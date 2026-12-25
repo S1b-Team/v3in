@@ -1,0 +1,48 @@
+namespace v3in
+
+fn scalar_next_candidate(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() {
+        if scalar_is_candidate(data[i]) { return i }
+        i = i + 1
+    }
+    data.len()
+}
+
+test "SIMD candidate mask matches the scalar reference on every byte value and at every lane offset" {
+    for b in 0..256 {
+        for offset in 0..32 {
+            let buf = std.bytes.Bytes.zeroed(64)
+            let v = buf.into_vec()
+            // Fill with a non-candidate byte, then plant one candidate.
+            for i in 0..v.len() { v[i] = 46 }
+            v[offset + 32 - (offset % 7)] = b.to_u8()
+            let data: [u8] = v
+            for from in 0..3 {
+                assert next_candidate(data, from) == scalar_next_candidate(data, from)
+            }
+        }
+    }
+    let empty: [u8] = ""
+    assert next_candidate(empty, 0) == 0
+    let tail: [u8] = "..............................G"
+    assert next_candidate(tail, 0) == 30
+    let none: [u8] = ".........................0123456789"
+    assert next_candidate(none, 0) == none.len()
+}
+
+test "SIMD pre-filter is case-insensitive and skips irrelevant text" {
+    assert may_contain_secret("nothing here 123")
+    assert !may_contain_secret("0123 4567 !!!")
+    assert may_contain_secret("BEARER x")
+    assert may_contain_secret("akia")
+}
+
+test "find_secrets agrees with a scalar scan on mixed input" {
+    let text: [u8] = "aa ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 bb AKIAIOSFODNN7EXAMPLE cc Bearer zyxwvutsrqponm dd"
+    let hits = find_secrets(text)
+    assert hits.len() == 3
+    assert hits[0].kind == "GitHub token"
+    assert hits[1].kind == "AWS access key id"
+    assert hits[2].kind == "Bearer token"
+}

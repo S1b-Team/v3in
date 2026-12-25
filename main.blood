@@ -1,0 +1,135 @@
+namespace v3in
+
+@derive(cli.Command)
+@cli.Command(name: "v3in", version: "0.1.0", about: "Defensive offline scanner for HAR and NDJSON HTTP captures")
+pub enum Cmd {
+    @cli.Command(help: "Scan a HAR or NDJSON capture for leaked secrets and weak HTTP security settings")
+    Scan(ScanArgs),
+    @cli.Command(help: "Browse a capture in an interactive terminal UI")
+    Tui(TuiArgs),
+}
+
+@derive(cli.Command)
+pub struct ScanArgs {
+    @cli.Command(positional: true, help: "Capture file (.har or NDJSON)")
+    file: str,
+    @cli.Command(short: "j", long: "json", help: "Emit JSON instead of the text report")
+    json: bool,
+    @cli.Command(long: "min-severity", default: "low", value_name: "LEVEL", help: "Lowest severity to report: low, med or high")
+    min_severity: str,
+    @cli.Command(long: "max-mb", default: "64", value_name: "MB", help: "Reject files larger than this many MiB")
+    max_mb: u64,
+    @cli.Command(long: "format", default: "auto", value_name: "FMT", help: "Input format: auto, har or ndjson")
+    format: str,
+    @cli.Command(long: "no-color", help: "Disable colors even on a terminal (NO_COLOR is also honored)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+pub struct TuiArgs {
+    @cli.Command(positional: true, help: "Capture file (.har or NDJSON)")
+    file: str,
+    @cli.Command(long: "min-severity", default: "low", value_name: "LEVEL", help: "Initial severity filter: low (all), med or high")
+    min_severity: str,
+    @cli.Command(long: "max-mb", default: "64", value_name: "MB", help: "Reject files larger than this many MiB")
+    max_mb: u64,
+    @cli.Command(long: "format", default: "auto", value_name: "FMT", help: "Input format: auto, har or ndjson")
+    format: str,
+}
+
+pub struct Options {
+    pub file: str,
+    pub json: bool,
+    pub min_severity: Severity,
+    pub max_bytes: u64,
+    pub format: Format,
+    pub color: bool,
+}
+
+/// Colors are used only on a terminal, without --no-color, without NO_COLOR and outside dumb terminals.
+priv fn color_enabled(no_color: bool, stdout_tty: bool, no_color_env: Option<str>, term_env: Option<str>) -> bool {
+    if no_color || !stdout_tty { return false }
+    if no_color_env is .Some(v) {
+        if v.len() > 0 { return false }
+    }
+    if term_env is .Some(t) {
+        if t == "dumb" { return false }
+    }
+    true
+}
+
+/// Exit codes: 0 clean, 1 input/CLI error, 2 findings at or above min severity.
+pub fn run_scan(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(o.file, o.max_bytes)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("v3in: cannot read $path ($kind); files must be regular, not symlinks, and at most ${o.max_bytes} bytes")
+            return 1
+        },
+    }
+    let entries = try { parse_capture(data.view_of(), o.format)? } catch {
+        ScanError { message } => {
+            std.sys.Stdio.eprintln("v3in: ${o.file}: $message")
+            return 1
+        },
+    }
+    let chosen = o.format
+    if chosen is .Auto { chosen = detect_format(data.view_of()) ?? Format.Ndjson }
+    let findings = filter_severity(evaluate_all(entries), o.min_severity)
+    findings.sort_by({ (a: Finding, b: Finding) -> Ordering => b.severity.rank().cmp(a.severity.rank()) })
+    let report = build_report(o.file, format_label(chosen), entries.len(), o.min_severity, findings)
+    let text = if o.json { render_json(report) } else if o.color { render_styled(report) } else { render_text(report) }
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+    if findings.len() > 0 { 2 } else { 0 }
+}
+
+priv fn check_common(min_severity: str, format: str, max_mb: u64) -> Option<(Severity, Format)> needs { std.sys.Stdio } {
+    let min = parse_severity(min_severity)
+    let fmt = parse_format(format)
+    if min is .None {
+        std.sys.Stdio.eprintln("v3in: --min-severity must be low, med or high")
+        return Option.None
+    }
+    if fmt is .None {
+        std.sys.Stdio.eprintln("v3in: --format must be auto, har or ndjson")
+        return Option.None
+    }
+    if max_mb == 0 || max_mb > 4096 {
+        std.sys.Stdio.eprintln("v3in: --max-mb must be between 1 and 4096")
+        return Option.None
+    }
+    Option.Some((min ?? Severity.Low, fmt ?? Format.Auto))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    let cmd = try { cli.parse<Cmd>(std.os.args())? } catch {
+        u => {
+            let code = cli.report(u)
+            if code == 0 { return 0 }
+            return 1
+        },
+    }
+    match cmd {
+        Cmd.Scan(s) => {
+            if check_common(s.min_severity, s.format, s.max_mb) is .Some(parsed) {
+                let color = !s.json && color_enabled(s.no_color, std.sys.Stdio.is_tty(1), std.sys.Env.var("NO_COLOR"), std.sys.Env.var("TERM"))
+                run_scan(Options {
+                    file: s.file.clone(),
+                    json: s.json,
+                    min_severity: parsed.0,
+                    max_bytes: s.max_mb * 1024 * 1024,
+                    format: parsed.1,
+                    color,
+                })
+            } else {
+                1
+            }
+        },
+        Cmd.Tui(t) => {
+            if check_common(t.min_severity, t.format, t.max_mb) is .Some(parsed) {
+                run_tui(t.file, parsed.0, t.max_mb * 1024 * 1024, parsed.1)
+            } else {
+                1
+            }
+        },
+    }
+}

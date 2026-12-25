@@ -1,0 +1,191 @@
+namespace v3in
+
+pub struct ScanError {
+    pub message: str,
+}
+
+priv fn perr(move message: str) -> ScanError { ScanError { message } }
+
+priv fn skip_ws(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) {
+        i = i + 1
+    }
+    i
+}
+
+/// HAR when the root object has a "log" member; otherwise NDJSON.
+pub fn detect_format(data: [u8]) -> Format fails { ScanError } {
+    let start = skip_ws(data, 0)
+    if start < data.len() && data[start] == 123 {
+        let root = std.json.Cursor.new(data[start..data.len()])
+        let log = try { root.get_field("log")? } catch { std.json.Bad { .. } => fail perr("input is not valid JSON") }
+        if log is .Some(_) { return Format.Har }
+    }
+    Format.Ndjson
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Str { return v.as_str()? }
+    }
+    ""
+}
+
+priv fn opt_int(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? is .Number { return v.as_i64()? }
+        if v.kind()? is .Str {
+            return std.num.parse_i64(v.as_str()?) ?? 0
+        }
+    }
+    0
+}
+
+priv fn value_text(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    match v.kind()? {
+        std.json.Kind.Str => v.as_str()?,
+        std.json.Kind.Number => std.bytes.to_str(v.raw()?) ?? "",
+        std.json.Kind.Bool => if v.as_bool()? { "true" } else { "false" },
+        std.json.Kind.Null => "",
+        std.json.Kind.Array => "",
+        std.json.Kind.Object => "",
+    }
+}
+
+/// Headers as [{"name": .., "value": ..}] or as {"Name": "value"}.
+priv fn read_headers(c: std.json.Cursor) -> Vec<Header> fails { std.json.Bad } {
+    let out: Vec<Header> = []
+    let cur = c
+    match c.kind()? {
+        std.json.Kind.Array => {
+            while cur.next_elem()? is .Some(item) {
+                if item.kind()? is .Object {
+                    out.push(Header { name: opt_str(item, "name")?, value: opt_str(item, "value")? })
+                }
+            }
+        },
+        std.json.Kind.Object => {
+            while cur.next_field()? is .Some(f) {
+                out.push(Header { name: f.key_str()?, value: value_text(f.value)? })
+            }
+        },
+        std.json.Kind.Null => {},
+        std.json.Kind.Bool => {},
+        std.json.Kind.Number => {},
+        std.json.Kind.Str => {},
+    }
+    out
+}
+
+priv fn har_entry(e: std.json.Cursor, index: u64) -> Entry fails { std.json.Bad } {
+    let method = ""
+    let url = ""
+    let req_headers: Vec<Header> = []
+    if e.opt_field("request")? is .Some(req) {
+        if req.kind()? is .Object {
+            method = opt_str(req, "method")?
+            url = opt_str(req, "url")?
+            if req.opt_field("headers")? is .Some(h) { req_headers = read_headers(h)? }
+        }
+    }
+    let status: i64 = 0
+    let resp_headers: Vec<Header> = []
+    let body = ""
+    if e.opt_field("response")? is .Some(resp) {
+        if resp.kind()? is .Object {
+            status = opt_int(resp, "status")?
+            if resp.opt_field("headers")? is .Some(h) { resp_headers = read_headers(h)? }
+            if resp.opt_field("content")? is .Some(content) {
+                if content.kind()? is .Object { body = opt_str(content, "text")? }
+            }
+        }
+    }
+    Entry { index, method, url, status, request_headers: req_headers, response_headers: resp_headers, body }
+}
+
+pub fn parse_har(data: [u8]) -> Vec<Entry> fails { ScanError } {
+    let out: Vec<Entry> = []
+    let parsed = try {
+        let root = std.json.Cursor.new(data)
+        if !(root.kind()? is .Object) { fail perr("HAR root is not a JSON object") }
+        let log = root.field("log")?
+        if !(log.kind()? is .Object) { fail perr("HAR 'log' is not an object") }
+        let entries = log.field("entries")?
+        if !(entries.kind()? is .Array) { fail perr("HAR 'log.entries' is not an array") }
+        let cur = entries
+        let index: u64 = 0
+        while cur.next_elem()? is .Some(e) {
+            if e.kind()? is .Object {
+                out.push(har_entry(e, index)?)
+            }
+            index = index + 1
+        }
+        true
+    } catch {
+        std.json.Bad { at, .. } => fail perr("invalid HAR JSON at byte $at"),
+        ScanError { message } => fail perr(message),
+    }
+    let _ = parsed
+    out
+}
+
+priv fn ndjson_entry(o: std.json.Cursor, index: u64) -> Entry fails { std.json.Bad } {
+    let req_headers: Vec<Header> = []
+    if o.opt_field("request_headers")? is .Some(h) { req_headers = read_headers(h)? }
+    let resp_headers: Vec<Header> = []
+    if o.opt_field("response_headers")? is .Some(h) {
+        resp_headers = read_headers(h)?
+    } else if o.opt_field("headers")? is .Some(h) {
+        resp_headers = read_headers(h)?
+    }
+    let body = ""
+    if o.opt_field("body")? is .Some(b) {
+        body = value_text(b)?
+    } else if o.opt_field("response_body")? is .Some(b) {
+        body = value_text(b)?
+    }
+    Entry {
+        index,
+        method: opt_str(o, "method")?,
+        url: opt_str(o, "url")?,
+        status: opt_int(o, "status")?,
+        request_headers: req_headers,
+        response_headers: resp_headers,
+        body,
+    }
+}
+
+pub fn parse_ndjson(data: [u8]) -> Vec<Entry> fails { ScanError } {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    let line_no: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        line_no = line_no + 1
+        let line = std.bytes.trim_ascii(data[start..end])
+        if line.len() == 0 { continue }
+        let parsed = try {
+            let o = std.json.Cursor.new(line)
+            if !(o.kind()? is .Object) { fail perr("NDJSON line $line_no is not a JSON object") }
+            out.push(ndjson_entry(o, out.len())?)
+            true
+        } catch {
+            std.json.Bad { at, .. } => fail perr("invalid NDJSON on line $line_no (byte $at)"),
+            ScanError { message } => fail perr(message),
+        }
+        let _ = parsed
+    }
+    out
+}
+
+pub fn parse_capture(data: [u8], format: Format) -> Vec<Entry> fails { ScanError } {
+    let chosen = format
+    if chosen is .Auto { chosen = detect_format(data)? }
+    match chosen {
+        Format.Har => parse_har(data)?,
+        Format.Ndjson => parse_ndjson(data)?,
+        Format.Auto => parse_ndjson(data)?,
+    }
+}

@@ -1,0 +1,213 @@
+namespace v3in
+
+priv fn entry_with(url: str, status: i64, move req: Vec<Header>, move resp: Vec<Header>, body: str) -> Entry {
+    Entry { index: 0, method: "GET", url: url.clone(), status, request_headers: req, response_headers: resp, body: body.clone() }
+}
+
+priv fn ids(findings: Vec<Finding>) -> str {
+    let out = ""
+    for f in findings {
+        if out.len() > 0 { out.push(",") }
+        out.push(f.id)
+    }
+    out
+}
+
+priv fn has_id(findings: Vec<Finding>, id: str) -> bool {
+    for f in findings {
+        if f.id == id { return true }
+    }
+    false
+}
+
+priv fn all_text(findings: Vec<Finding>) -> str {
+    let out = ""
+    for f in findings {
+        out.push(f.url)
+        out.push(f.message)
+        out.push(f.evidence)
+    }
+    out
+}
+
+priv fn hardened_headers() -> Vec<Header> {
+    [
+        Header { name: "Content-Type", value: "text/html" },
+        Header { name: "Content-Security-Policy", value: "default-src 'self'" },
+        Header { name: "Strict-Transport-Security", value: "max-age=63072000" },
+        Header { name: "X-Content-Type-Options", value: "nosniff" },
+        Header { name: "Referrer-Policy", value: "no-referrer" },
+    ]
+}
+
+test "HAR parsing extracts request, response, headers and body" {
+    let har = "{\"log\":{\"entries\":[{\"request\":{\"method\":\"POST\",\"url\":\"https://a.example/x\",\"headers\":[{\"name\":\"Origin\",\"value\":\"https://o\"}]},\"response\":{\"status\":201,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"}],\"content\":{\"text\":\"hello\"}}},{\"request\":{\"method\":\"GET\",\"url\":\"https://a.example/y\"},\"response\":{\"status\":404}}]}}"
+    let entries = parse_capture(har, Format.Auto)?
+    assert entries.len() == 2
+    assert entries[0].method == "POST"
+    assert entries[0].url == "https://a.example/x"
+    assert entries[0].status == 201
+    assert entries[0].request_headers.len() == 1
+    assert entries[0].request_headers[0].name == "Origin"
+    assert entries[0].response_headers[0].value == "application/json"
+    assert entries[0].body == "hello"
+    assert entries[1].index == 1
+    assert entries[1].status == 404
+    assert entries[1].body == ""
+    assert detect_format(har)? is .Har
+}
+
+test "NDJSON parsing supports header objects, header arrays and body aliases" {
+    let nd = "{\"method\":\"GET\",\"url\":\"https://a.example/\",\"status\":200,\"request_headers\":{\"Origin\":\"https://o\"},\"response_headers\":[{\"name\":\"Server\",\"value\":\"nginx\"}],\"body\":\"one\"}\n\n{\"method\":\"PUT\",\"url\":\"https://b.example/\",\"status\":\"204\",\"headers\":{\"X-Powered-By\":\"PHP\"},\"response_body\":\"two\"}\n"
+    let entries = parse_capture(nd, Format.Auto)?
+    assert entries.len() == 2
+    assert entries[0].request_headers[0].value == "https://o"
+    assert entries[0].response_headers[0].name == "Server"
+    assert entries[0].body == "one"
+    assert entries[1].method == "PUT"
+    assert entries[1].status == 204
+    assert entries[1].response_headers[0].name == "X-Powered-By"
+    assert entries[1].body == "two"
+    assert detect_format(nd)? is .Ndjson
+    let forced = parse_capture(nd, Format.Ndjson)?
+    assert forced.len() == 2
+}
+
+test "invalid input is reported as a parse error" {
+    let bad = try { parse_capture("{\"log\":{\"entries\":[", Format.Auto)? } catch { ScanError { .. } => [] }
+    assert bad.len() == 0
+    let bad_line = try { parse_ndjson("{\"a\":1}\nnot json\n")? } catch { ScanError { message } => { assert std.text.contains(message, "line 2"); [] } }
+    assert bad_line.len() == 0
+}
+
+test "SEC-001 flags sensitive query parameters and redacts their values" {
+    let e = entry_with("https://a.example/cb?Access_Token=TOPSECRETVALUE&page=2&password=hunter2", 200, [], hardened_headers(), "")
+    let f = evaluate(e)
+    assert ids(f) == "SEC-001,SEC-001"
+    assert f[0].evidence == "Access_Token=[redacted]"
+    assert f[0].url == "https://a.example/cb?Access_Token=[redacted]&page=2&password=[redacted]"
+    let text = all_text(f)
+    assert !std.text.contains(text, "TOPSECRETVALUE")
+    assert !std.text.contains(text, "hunter2")
+}
+
+test "SEC-002 detects token patterns in URL, headers and body" {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    let req: Vec<Header> = [Header { name: "X-Token", value: "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" }, Header { name: "Authorization", value: "Bearer abcdefghijklmnop" }]
+    let resp: Vec<Header> = [Header { name: "X-Debug", value: "key sk_live_abcdefghijklmnop" }]
+    let e = entry_with("https://a.example/AKIAIOSFODNN7EXAMPLE", 200, req, resp, "jwt $jwt slack xoxp-1234567890-abcdef")
+    let f = evaluate(e)
+    let text = ids(f)
+    assert std.text.contains(text, "SEC-002")
+    let joined = ""
+    for x in f { joined.push(x.message); joined.push("|") }
+    assert std.text.contains(joined, "AWS access key id leaked in URL")
+    assert std.text.contains(joined, "GitHub token leaked in request header X-Token")
+    assert std.text.contains(joined, "Stripe secret key leaked in response header X-Debug")
+    assert std.text.contains(joined, "JWT leaked in response body")
+    assert std.text.contains(joined, "Slack token leaked in response body")
+    assert !std.text.contains(joined, "Bearer")
+    let all = all_text(f)
+    assert !std.text.contains(all, "IOSFODNN7EXAMPLE")
+    assert !std.text.contains(all, "QRSTUVWXYZ")
+    assert !std.text.contains(all, "dozjgNryP4J3jVmNHl0w5N")
+    assert !std.text.contains(all, "abcdefghijklmnop")
+}
+
+test "SEC-002 ignores lookalikes and short prefixes" {
+    let e = entry_with("https://a.example/eyJusttext", 200, [], hardened_headers(), "AKIA123 gh_x sk_live_short")
+    assert !has_id(evaluate(e), "SEC-002")
+}
+
+test "redaction keeps only a short prefix" {
+    assert redact_secret("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ") == "ghp_AB...[redacted]"
+    assert redact_secret("short") == "...[redacted]"
+}
+
+test "HDR-001 flags missing and weak CSP" {
+    let missing = entry_with("https://a.example/", 200, [], [Header { name: "Content-Type", value: "text/html" }], "")
+    assert has_id(evaluate(missing), "HDR-001")
+    let no_type = entry_with("https://a.example/", 200, [], [], "")
+    assert has_id(evaluate(no_type), "HDR-001")
+    let image = entry_with("https://a.example/a.png", 200, [], [Header { name: "Content-Type", value: "image/png" }], "")
+    assert !has_id(evaluate(image), "HDR-001")
+    let weak = entry_with("https://a.example/", 200, [], [Header { name: "Content-Type", value: "text/html" }, Header { name: "Content-Security-Policy", value: "script-src 'self' 'unsafe-inline'" }], "")
+    let wf = evaluate(weak)
+    assert has_id(wf, "HDR-001")
+    assert std.text.contains(all_text(wf), "unsafe-inline")
+    let wild = entry_with("https://a.example/", 200, [], [Header { name: "Content-Type", value: "application/json" }, Header { name: "Content-Security-Policy", value: "default-src *; img-src 'self'" }], "")
+    assert has_id(evaluate(wild), "HDR-001")
+    let strong = entry_with("https://a.example/", 200, [], hardened_headers(), "")
+    assert evaluate(strong).len() == 0
+}
+
+test "HDR-002 flags missing HSTS only on HTTPS" {
+    let https = entry_with("https://a.example/", 200, [], [Header { name: "Content-Type", value: "image/png" }, Header { name: "X-Content-Type-Options", value: "nosniff" }, Header { name: "Referrer-Policy", value: "no-referrer" }], "")
+    assert ids(evaluate(https)) == "HDR-002"
+    let http = entry_with("http://a.example/", 200, [], [Header { name: "Content-Type", value: "image/png" }, Header { name: "X-Content-Type-Options", value: "nosniff" }, Header { name: "Referrer-Policy", value: "no-referrer" }], "")
+    assert evaluate(http).len() == 0
+}
+
+test "HDR-003 and HDR-004 flag missing nosniff and Referrer-Policy" {
+    let e = entry_with("http://a.example/", 200, [], [Header { name: "Content-Type", value: "image/png" }, Header { name: "X-Content-Type-Options", value: "sniff" }], "")
+    assert ids(evaluate(e)) == "HDR-003,HDR-004"
+    let not_found = entry_with("http://a.example/", 404, [], [Header { name: "Content-Type", value: "image/png" }], "")
+    assert evaluate(not_found).len() == 0
+}
+
+test "CKY-001 flags cookie attribute problems" {
+    let base = hardened_headers()
+    let resp = base.clone()
+    resp.push(Header { name: "Set-Cookie", value: "sid=abc; Path=/; SameSite=None" })
+    let f = evaluate(entry_with("https://a.example/", 200, [], resp, ""))
+    assert ids(f) == "CKY-001,CKY-001,CKY-001"
+    assert f[0].severity is .High
+    assert !std.text.contains(all_text(f), "abc")
+    let ok = base.clone()
+    ok.push(Header { name: "set-cookie", value: "sid=abc; Secure; HttpOnly; SameSite=Lax" })
+    assert evaluate(entry_with("https://a.example/", 200, [], ok, "")).len() == 0
+    let plain_http = base.clone()
+    plain_http.push(Header { name: "Set-Cookie", value: "sid=abc; HttpOnly" })
+    assert evaluate(entry_with("http://a.example/", 200, [], plain_http, "")).len() == 0
+}
+
+test "CORS-001 and CORS-002 flag credentialed cross-origin mistakes" {
+    let star = hardened_headers()
+    star.push(Header { name: "Access-Control-Allow-Origin", value: "*" })
+    star.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+    assert ids(evaluate(entry_with("https://a.example/", 200, [], star, ""))) == "CORS-001"
+    let refl = hardened_headers()
+    refl.push(Header { name: "Access-Control-Allow-Origin", value: "https://evil.example" })
+    refl.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+    let req: Vec<Header> = [Header { name: "Origin", value: "https://evil.example" }]
+    assert ids(evaluate(entry_with("https://a.example/", 200, req, refl, ""))) == "CORS-002"
+    let no_creds = hardened_headers()
+    no_creds.push(Header { name: "Access-Control-Allow-Origin", value: "*" })
+    assert evaluate(entry_with("https://a.example/", 200, [], no_creds, "")).len() == 0
+}
+
+test "INF-001 flags verbose fingerprint headers" {
+    let r = hardened_headers()
+    r.push(Header { name: "Server", value: "nginx/1.24.0" })
+    r.push(Header { name: "X-Powered-By", value: "Express" })
+    r.push(Header { name: "X-AspNet-Version", value: "4.0" })
+    assert ids(evaluate(entry_with("https://a.example/", 200, [], r, ""))) == "INF-001,INF-001,INF-001"
+    let plain = hardened_headers()
+    plain.push(Header { name: "Server", value: "nginx" })
+    assert evaluate(entry_with("https://a.example/", 200, [], plain, "")).len() == 0
+}
+
+test "severity filtering keeps findings at or above the minimum" {
+    let e = entry_with("https://a.example/?token=x", 200, [], [], "")
+    let all = evaluate(e)
+    let high = filter_severity(all, Severity.High)
+    let med = filter_severity(all, Severity.Med)
+    assert high.len() == 1
+    assert high[0].id == "SEC-001"
+    assert med.len() < all.len()
+    assert med.len() > high.len()
+    for f in med { assert !(f.severity is .Low) }
+    assert parse_severity("HIGH") is .Some(_)
+    assert parse_severity("bogus") is .None
+    assert parse_format("ndjson") is .Some(_)
+}

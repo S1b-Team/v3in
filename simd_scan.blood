@@ -1,0 +1,145 @@
+// Kernel: candidate_mask uses std.simd.u8x32 to flag 32 bytes at a time whose ASCII-lowercase value starts a known secret prefix.
+// Reference: simd_scan.blood#scalar_is_candidate
+// Test: simd_scan_tests.blood#SIMD candidate mask matches the scalar reference on every byte value and at every lane offset
+namespace v3in
+
+/// Lowercase first bytes of the secret prefixes: eyJ, ghp_, github_pat_, AKIA, xoxb-/xoxp-, sk_live_, "Bearer ".
+priv fn scalar_is_candidate(b: u8) -> bool {
+    let c = std.text.ascii_lower(b)
+    c == 101 || c == 103 || c == 97 || c == 120 || c == 115 || c == 98
+}
+
+/// Bit i of the result is set when lane i holds a candidate byte.
+priv fn candidate_mask(v: simd<u8, 32>) -> u32 {
+    let lower = std.simd.u8x32.to_ascii_lower(v)
+    let m = lower == std.simd.u8x32.splat(101)
+    m = m | (lower == std.simd.u8x32.splat(103))
+    m = m | (lower == std.simd.u8x32.splat(97))
+    m = m | (lower == std.simd.u8x32.splat(120))
+    m = m | (lower == std.simd.u8x32.splat(115))
+    m = m | (lower == std.simd.u8x32.splat(98))
+    std.simd.boolx32.bitmask(m)
+}
+
+/// First offset >= from whose byte can start a secret prefix, or data.len() when none remains.
+pub fn next_candidate(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 32 <= data.len() {
+        let mask = candidate_mask(std.simd.u8x32.load_slice(data, i))
+        if mask != 0 {
+            let lane: u64 = 0
+            while (mask >> lane.to_u32()) & 1 == 0 { lane = lane + 1 }
+            return i + lane
+        }
+        i = i + 32
+    }
+    while i < data.len() {
+        if scalar_is_candidate(data[i]) { return i }
+        i = i + 1
+    }
+    data.len()
+}
+
+/// True when the slice may contain any known secret prefix.
+pub fn may_contain_secret(data: [u8]) -> bool {
+    next_candidate(data, 0) < data.len()
+}
+
+pub fn is_token_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+}
+
+pub fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn matches_at(data: [u8], at: u64, lit: str) -> bool {
+    let l: [u8] = lit
+    if at + l.len() > data.len() { return false }
+    std.bytes.eq(data[at..at + l.len()], l)
+}
+
+priv fn matches_at_ci(data: [u8], at: u64, lit: str) -> bool {
+    let l: [u8] = lit
+    if at + l.len() > data.len() { return false }
+    std.bytes.eq_ignore_ascii_case(data, at, at + l.len(), lit)
+}
+
+/// A secret located in a byte slice: [start, end).
+pub struct SecretHit {
+    pub start: u64,
+    pub end: u64,
+    pub kind: str,
+}
+
+/// Checks whether a known secret starts exactly at the given offset; returns its end offset.
+priv fn secret_end_at(data: [u8], at: u64) -> Option<(u64, str)> {
+    // JWT: eyJ <b64url> . <b64url> . <b64url>
+    if matches_at(data, at, "eyJ") {
+        let i = at + 3
+        let dots: u64 = 0
+        while i < data.len() {
+            let b = data[i]
+            if b == 46 { dots = dots + 1 }
+            else if !is_token_byte(b) { break }
+            i = i + 1
+        }
+        if dots == 2 && i > at + 20 { return Option.Some((i, "JWT")) }
+    }
+    if matches_at(data, at, "github_pat_") {
+        let i = at + 11
+        while i < data.len() && (is_alnum(data[i]) || data[i] == 95) { i = i + 1 }
+        if i >= at + 11 + 20 { return Option.Some((i, "GitHub token")) }
+    }
+    if matches_at(data, at, "ghp_") || matches_at(data, at, "gho_") || matches_at(data, at, "ghs_") {
+        let i = at + 4
+        while i < data.len() && is_alnum(data[i]) { i = i + 1 }
+        if i >= at + 4 + 20 { return Option.Some((i, "GitHub token")) }
+    }
+    if matches_at(data, at, "AKIA") {
+        let i = at + 4
+        let ok = true
+        while i < at + 20 && i < data.len() {
+            let b = data[i]
+            if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90)) { ok = false }
+            i = i + 1
+        }
+        if ok && i == at + 20 && (i == data.len() || !is_alnum(data[i])) { return Option.Some((i, "AWS access key id")) }
+    }
+    if matches_at(data, at, "xoxb-") || matches_at(data, at, "xoxp-") || matches_at(data, at, "xoxa-") {
+        let i = at + 5
+        while i < data.len() && (is_alnum(data[i]) || data[i] == 45) { i = i + 1 }
+        if i >= at + 5 + 10 { return Option.Some((i, "Slack token")) }
+    }
+    if matches_at(data, at, "sk_live_") || matches_at(data, at, "rk_live_") {
+        let i = at + 8
+        while i < data.len() && is_alnum(data[i]) { i = i + 1 }
+        if i >= at + 8 + 10 { return Option.Some((i, "Stripe secret key")) }
+    }
+    if matches_at_ci(data, at, "bearer ") {
+        let i = at + 7
+        while i < data.len() && data[i] == 32 { i = i + 1 }
+        let start = i
+        while i < data.len() && (is_token_byte(data[i]) || data[i] == 46 || data[i] == 61 || data[i] == 47 || data[i] == 43) { i = i + 1 }
+        if i >= start + 8 { return Option.Some((i, "Bearer token")) }
+    }
+    Option.None
+}
+
+/// Finds every known secret in the slice, using the SIMD pre-filter to skip irrelevant bytes.
+pub fn find_secrets(data: [u8]) -> Vec<SecretHit> {
+    let out: Vec<SecretHit> = []
+    let at = next_candidate(data, 0)
+    while at < data.len() {
+        let boundary = at == 0 || !is_token_byte(data[at - 1])
+        if boundary {
+            if secret_end_at(data, at) is .Some(hit) {
+                out.push(SecretHit { start: at, end: hit.0, kind: hit.1 })
+                at = hit.0
+                continue
+            }
+        }
+        at = next_candidate(data, at + 1)
+    }
+    out
+}

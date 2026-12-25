@@ -1,0 +1,2500 @@
+namespace v3in
+
+/// One captured exchange prepared for display. Every string is redacted and sanitized.
+pub struct TuiEntry {
+    pub index: u64,
+    pub method: str,
+    pub url: str,
+    pub status: i64,
+    pub findings: Vec<Finding>,
+    pub request_headers: Vec<Header>,
+    pub response_headers: Vec<Header>,
+}
+
+@derive(Copy, Eq)
+pub enum Key {
+    Char(u32),
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    Enter,
+    Esc,
+    Backspace,
+    CtrlC,
+    CtrlD,
+    CtrlU,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F3,
+    Mouse { btn: u64, x: u64, y: u64, press: bool },
+    Other,
+}
+
+pub struct TuiState {
+    pub file: str,
+    pub format: str,
+    pub entries: Vec<TuiEntry>,
+    pub selected: u64,
+    pub offset: u64,
+    pub detail_scroll: u64,
+    pub focus_detail: bool,
+    pub min_severity: Severity,
+    pub base_severity: Severity,
+    pub query: str,
+    pub searching: bool,
+    pub quit: bool,
+    pub list_rows: u64,
+    pub sort_risk: bool,
+    pub help: bool,
+    pub tick: u64,
+    pub anim_enabled: bool,
+    pub flash_ticks: u8,
+    pub intro_ticks: u8,
+    pub view_width: u64,
+    pub view_height: u64,
+    pub tab: u64,
+    pub heat_sel: u64,
+    pub heat_off: u64,
+    pub vault_sel: u64,
+    pub vault_off: u64,
+}
+
+// ---------------------------------------------------------------- data
+
+priv fn is_sensitive_header(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n == "authorization" || n == "proxy-authorization" || n == "cookie" || n == "x-api-key" || n == "api-key" || n == "apikey" || n == "x-auth-token" || n == "x-access-token" || n == "x-csrf-token" || n == "x-amz-security-token"
+}
+
+/// Header value safe to show: credential headers are hidden, cookie values are
+/// masked, and any known secret pattern is redacted.
+pub fn redact_header(name: str, value: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if is_sensitive_header(name) { return "[redacted]" }
+    if n == "set-cookie" {
+        let out = std.bytes.Bytes.new()
+        let parts = value.split(";")
+        let i: u64 = 0
+        for p in parts {
+            if i > 0 { out.push_str(";") }
+            if i == 0 {
+                let eq = p.find("=") ?? p.len()
+                out.push_str(p[0..eq])
+                if eq < p.len() { out.push_str("=[redacted]") }
+            } else {
+                out.push_str(p)
+            }
+            i = i + 1
+        }
+        return sanitize_text(redact_secrets_in(out.to_str() ?? "[redacted]"))
+    }
+    sanitize_text(redact_secrets_in(value))
+}
+
+priv fn redact_headers(headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in headers {
+        out.push(Header { name: sanitize_text(h.name), value: redact_header(h.name, h.value) })
+    }
+    out
+}
+
+/// Builds the display model from parsed entries and their findings.
+pub fn build_tui_entries(entries: Vec<Entry>, findings: Vec<Finding>) -> Vec<TuiEntry> {
+    let out: Vec<TuiEntry> = []
+    for e in entries {
+        let mine: Vec<Finding> = []
+        for f in findings {
+            if f.entry == e.index {
+                mine.push(Finding {
+                    id: f.id.clone(),
+                    severity: f.severity,
+                    entry: f.entry,
+                    method: f.method.clone(),
+                    url: f.url.clone(),
+                    message: sanitize_text(f.message),
+                    evidence: sanitize_text(f.evidence),
+                })
+            }
+        }
+        mine.sort_by({ (a: Finding, b: Finding) -> Ordering => b.severity.rank().cmp(a.severity.rank()) })
+        out.push(TuiEntry {
+            index: e.index,
+            method: sanitize_text(e.method),
+            url: sanitize_text(redact_url(e.url)),
+            status: e.status,
+            findings: mine,
+            request_headers: redact_headers(e.request_headers),
+            response_headers: redact_headers(e.response_headers),
+        })
+    }
+    out
+}
+
+
+pub fn new_state(file: str, format: str, move entries: Vec<TuiEntry>, min: Severity) -> TuiState {
+    TuiState {
+        file: sanitize_text(file),
+        format: format.clone(),
+        entries,
+        selected: 0,
+        offset: 0,
+        detail_scroll: 0,
+        focus_detail: false,
+        min_severity: min,
+        base_severity: min,
+        query: "",
+        searching: false,
+        quit: false,
+        list_rows: 10,
+        sort_risk: false,
+        help: false,
+        tick: 0,
+        anim_enabled: true,
+        flash_ticks: 0,
+        intro_ticks: 6,
+        view_width: 140,
+        view_height: 36,
+        tab: 0,
+        heat_sel: 0,
+        heat_off: 0,
+        vault_sel: 0,
+        vault_off: 0,
+    }
+}
+
+/// Highest severity among findings at or above the minimum, if any.
+pub fn entry_top_severity(e: TuiEntry, min: Severity) -> Option<Severity> {
+    let top = Option.None
+    for f in e.findings {
+        if f.severity.rank() >= min.rank() {
+            if top is .Some(t) {
+                if f.severity.rank() > t.rank() { top = Option.Some(f.severity) }
+            } else {
+                top = Option.Some(f.severity)
+            }
+        }
+    }
+    top
+}
+
+priv fn contains_ci(hay: str, needle_lower: str) -> bool {
+    std.text.contains(std.text.ascii_lower_str(hay), needle_lower)
+}
+
+pub fn entry_visible(e: TuiEntry, min: Severity, query: str) -> bool {
+    if min.rank() > 0 && entry_top_severity(e, min) is .None { return false }
+    if query.len() == 0 { return true }
+    let q = std.text.ascii_lower_str(query)
+    if contains_ci(e.url, q) || contains_ci(e.method, q) { return true }
+    for f in e.findings {
+        if f.severity.rank() >= min.rank() && (contains_ci(f.id, q) || contains_ci(f.message, q)) { return true }
+    }
+    false
+}
+
+priv fn count_at_least(e: TuiEntry, min: Severity) -> u64 {
+    let n: u64 = 0
+    for f in e.findings {
+        if f.severity.rank() >= min.rank() { n = n + 1 }
+    }
+    n
+}
+
+/// Risk score: top severity first, then the number of findings at or above the filter.
+priv fn risk_key(e: TuiEntry, min: Severity) -> (u64, u64) {
+    let top = if entry_top_severity(e, min) is .Some(t) { t.rank().to_u64() + 1 } else { 0 }
+    (top, count_at_least(e, min))
+}
+
+/// Indexes of entries that pass the severity filter and the search query, in the active sort order.
+pub fn visible_indices(s: TuiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for e in s.entries {
+        if entry_visible(e, s.min_severity, s.query) { out.push(i) }
+        i = i + 1
+    }
+    if s.sort_risk {
+        // Insertion sort keeps capture order for ties and needs no captured closure state.
+        let j: u64 = 1
+        while j < out.len() {
+            let k = j
+            while k > 0 {
+                let a = risk_key(s.entries[out[k - 1]], s.min_severity)
+                let b = risk_key(s.entries[out[k]], s.min_severity)
+                let swap = b.0 > a.0 || (b.0 == a.0 && b.1 > a.1)
+                if !swap { break }
+                let tmp = out[k - 1]
+                out[k - 1] = out[k]
+                out[k] = tmp
+                k = k - 1
+            }
+            j = j + 1
+        }
+    }
+    out
+}
+
+/// Finding counts across the whole capture (not affected by filters).
+pub fn total_counts(s: TuiState) -> ReportCounts {
+    let all: Vec<Finding> = []
+    for e in s.entries {
+        for f in e.findings { all.push(f.clone()) }
+    }
+    count_severities(all)
+}
+
+// ---------------------------------------------------------------- keys
+
+priv fn utf8_len(b: u8) -> u64 {
+    if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+}
+
+priv fn decode_utf8(b: [u8], at: u64, len: u64) -> u32 {
+    if len == 1 { return b[at].to_u32() }
+    let c: u32 = 0
+    if len == 2 { c = (b[at] & 31u8).to_u32() }
+    else if len == 3 { c = (b[at] & 15u8).to_u32() }
+    else { c = (b[at] & 7u8).to_u32() }
+    for k in 1..len {
+        c = (c << 6) | (b[at + k] & 63u8).to_u32()
+    }
+    if c >= 1114112u32 || (c >= 55296u32 && c <= 57343u32) { 63u32 } else { c }
+}
+
+/// True when the input ends in an escape sequence that is not complete yet.
+pub fn escape_incomplete(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    if b[b.len() - 1] == 27u8 { return true }
+    // Walk back to the last ESC within a short window.
+    let i = b.len()
+    let steps: u64 = 0
+    while i > 0 && steps < 32 {
+        i = i - 1
+        steps = steps + 1
+        if b[i] == 27u8 {
+            if i + 1 >= b.len() { return true }
+            let intro = b[i + 1]
+            if intro == 91u8 {
+                // CSI: ends at a byte in 0x40..0x7E after the introducer.
+                let j = i + 2
+                while j < b.len() {
+                    if b[j] >= 64u8 && b[j] <= 126u8 { return false }
+                    j = j + 1
+                }
+                return true
+            }
+            if intro == 79u8 { return i + 2 >= b.len() }
+            return false
+        }
+    }
+    false
+}
+
+/// Leading decimal parameter of a CSI sequence (digits before the first ';'), capped.
+priv fn csi_number(p: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in p {
+        if c >= 48u8 && c <= 57u8 {
+            if n < 100000 { n = n * 10 + (c - 48u8).to_u64() }
+        } else {
+            break
+        }
+    }
+    n
+}
+
+/// Decodes the body of an SGR mouse report (`b;x;y` after `ESC [ <`). Coordinates are 1-based.
+pub fn decode_sgr_mouse(p: [u8], press: bool) -> Key {
+    let nums: Vec<u64> = [0, 0, 0]
+    let k: u64 = 0
+    for c in p {
+        if c == 59u8 {
+            k = k + 1
+        } else if c >= 48u8 && c <= 57u8 {
+            if k < 3 && nums[k] < 100000 { nums[k] = nums[k] * 10 + (c - 48u8).to_u64() }
+        } else {
+            return Key.Other
+        }
+    }
+    if k != 2 { return Key.Other }
+    Key.Mouse { btn: nums[0], x: nums[1], y: nums[2], press }
+}
+
+/// Splits raw terminal input into keys. Arrows, PgUp/PgDn and SS3 variants are recognized.
+pub fn decode_keys(b: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 27u8 {
+            if i + 1 < b.len() && (b[i + 1] == 91u8 || b[i + 1] == 79u8) {
+                if b[i + 1] == 79u8 {
+                    if i + 2 < b.len() {
+                        let k = b[i + 2]
+                        if k == 65u8 { out.push(Key.Up) }
+                        else if k == 66u8 { out.push(Key.Down) }
+                        else if k == 67u8 { out.push(Key.Right) }
+                        else if k == 68u8 { out.push(Key.Left) }
+                        else if k == 80u8 { out.push(Key.F1) }
+                        else if k == 81u8 { out.push(Key.F2) }
+                        else if k == 82u8 { out.push(Key.F3) }
+                        else { out.push(Key.Other) }
+                        i = i + 3
+                    } else {
+                        out.push(Key.Other)
+                        i = i + 2
+                    }
+                    continue
+                }
+                // CSI: collect parameter bytes until the final byte.
+                let j = i + 2
+                while j < b.len() && !(b[j] >= 64u8 && b[j] <= 126u8) { j = j + 1 }
+                if j >= b.len() {
+                    out.push(Key.Other)
+                    i = b.len()
+                    continue
+                }
+                let fin = b[j]
+                let params = b[i + 2..j]
+                if params.len() >= 1 && params[0] == 60u8 && (fin == 77u8 || fin == 109u8) {
+                    out.push(decode_sgr_mouse(params[1..params.len()], fin == 77u8))
+                    i = j + 1
+                    continue
+                }
+                let pnum = csi_number(params)
+                if fin == 65u8 { out.push(Key.Up) }
+                else if fin == 66u8 { out.push(Key.Down) }
+                else if fin == 67u8 { out.push(Key.Right) }
+                else if fin == 68u8 { out.push(Key.Left) }
+                else if fin == 126u8 && params.len() >= 1 && params[0] == 53u8 { out.push(Key.PageUp) }
+                else if fin == 126u8 && params.len() >= 1 && params[0] == 54u8 { out.push(Key.PageDown) }
+                else if fin == 126u8 && pnum == 11 { out.push(Key.F1) }
+                else if fin == 126u8 && pnum == 12 { out.push(Key.F2) }
+                else if fin == 126u8 && pnum == 13 { out.push(Key.F3) }
+                else if fin == 72u8 { out.push(Key.Char(103u32)) }
+                else if fin == 70u8 { out.push(Key.Char(71u32)) }
+                else { out.push(Key.Other) }
+                i = j + 1
+                continue
+            }
+            out.push(Key.Esc)
+            i = i + 1
+            continue
+        }
+        if c == 3u8 { out.push(Key.CtrlC) }
+        else if c == 4u8 { out.push(Key.CtrlD) }
+        else if c == 21u8 { out.push(Key.CtrlU) }
+        else if c == 9u8 { out.push(Key.Tab) }
+        else if c == 13u8 || c == 10u8 { out.push(Key.Enter) }
+        else if c == 127u8 || c == 8u8 { out.push(Key.Backspace) }
+        else if c < 32u8 { out.push(Key.Other) }
+        else {
+            let len = utf8_len(c)
+            if i + len <= b.len() {
+                out.push(Key.Char(decode_utf8(b, i, len)))
+                i = i + len
+                continue
+            }
+            out.push(Key.Other)
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn drop_last_char(s: str) -> str {
+    if s.len() == 0 { return "" }
+    let cut = s.len() - 1
+    let b: [u8] = s
+    while cut > 0 && (b[cut] & 192u8) == 128u8 { cut = cut - 1 }
+    s[0..cut].clone()
+}
+
+priv fn clamp_selection(mut s: TuiState) {
+    let vis = visible_indices(s)
+    if vis.len() == 0 { s.selected = 0 }
+    else if s.selected >= vis.len() { s.selected = vis.len() - 1 }
+    if s.selected < s.offset { s.offset = s.selected }
+    let rows = if s.list_rows == 0 { 1 } else { s.list_rows }
+    if s.selected >= s.offset + rows { s.offset = s.selected + 1 - rows }
+    if s.offset > s.selected { s.offset = s.selected }
+}
+
+priv fn flash(mut s: TuiState) {
+    if s.anim_enabled { s.flash_ticks = 4 }
+}
+
+priv fn move_selection(mut s: TuiState, down: bool, steps: u64) {
+    let vis = visible_indices(s)
+    if vis.len() == 0 { return }
+    let before = s.selected
+    if down {
+        s.selected = std.num.min(s.selected + steps, vis.len() - 1)
+    } else {
+        s.selected = if s.selected > steps { s.selected - steps } else { 0 }
+    }
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+    if s.selected != before { flash(mut s) }
+}
+
+priv fn page_step(s: TuiState) -> u64 {
+    if s.list_rows > 1 { s.list_rows - 1 } else { 1 }
+}
+
+priv fn page_move(mut s: TuiState, down: bool) {
+    let step = page_step(s)
+    if s.focus_detail {
+        if down { s.detail_scroll = s.detail_scroll + step }
+        else { s.detail_scroll = if s.detail_scroll > step { s.detail_scroll - step } else { 0 } }
+    } else {
+        move_selection(mut s, down, step)
+    }
+}
+
+priv fn half_page(s: TuiState) -> u64 {
+    let p = page_step(s) / 2
+    if p == 0 { 1 } else { p }
+}
+
+priv fn half_move(mut s: TuiState, down: bool) {
+    let step = half_page(s)
+    if s.focus_detail {
+        if down { s.detail_scroll = s.detail_scroll + step }
+        else { s.detail_scroll = if s.detail_scroll > step { s.detail_scroll - step } else { 0 } }
+    } else {
+        move_selection(mut s, down, step)
+    }
+}
+
+/// Toggles capture order and highest-risk-first, keeping the selected entry.
+priv fn toggle_sort(mut s: TuiState) {
+    let vis = visible_indices(s)
+    let current = if vis.len() > 0 && s.selected < vis.len() { Option.Some(vis[s.selected]) } else { Option.None<u64> }
+    s.sort_risk = !s.sort_risk
+    let next = visible_indices(s)
+    s.selected = 0
+    if current is .Some(idx) {
+        let i: u64 = 0
+        for v in next {
+            if v == idx { s.selected = i }
+            i = i + 1
+        }
+    }
+    s.offset = 0
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+    flash(mut s)
+}
+
+priv fn handle_search_key(mut s: TuiState, key: Key) {
+    match key {
+        Key.Enter => s.searching = false,
+        Key.Esc => {
+            s.searching = false
+            s.query = ""
+        },
+        Key.Backspace => s.query = drop_last_char(s.query),
+        Key.Char(c) => {
+            if c >= 32u32 && c != 127u32 && s.query.len() < 128 {
+                s.query.push(std.text.from_scalar(c))
+            }
+        },
+        Key.Up => move_selection(mut s, false, 1),
+        Key.Down => move_selection(mut s, true, 1),
+        Key.PageUp => page_move(mut s, false),
+        Key.PageDown => page_move(mut s, true),
+        Key.CtrlU => half_move(mut s, false),
+        Key.CtrlD => half_move(mut s, true),
+        Key.CtrlC => s.quit = true,
+        Key.Tab => {},
+        Key.Left => {},
+        Key.Right => {},
+        Key.F1 => {},
+        Key.F2 => {},
+        Key.F3 => {},
+        Key.Mouse { .. } => {},
+        Key.Other => {},
+    }
+    if !(key is .Up | .Down | .PageUp | .PageDown | .CtrlU | .CtrlD) {
+        s.selected = 0
+        s.offset = 0
+        s.detail_scroll = 0
+    }
+    clamp_selection(mut s)
+}
+
+/// Applies one key to the state. Pure: no terminal or file access.
+pub fn handle_key(mut s: TuiState, key: Key) {
+    s.intro_ticks = 0
+    if key is .CtrlC {
+        s.quit = true
+        return
+    }
+    if s.help {
+        match key {
+            Key.Esc => s.help = false,
+            Key.Enter => s.help = false,
+            Key.Char(c) => {
+                if c == 63u32 { s.help = false }
+                else if c == 113u32 { s.quit = true }
+            },
+            _ => {},
+        }
+        return
+    }
+    match key {
+        Key.Mouse { btn, x, y, press } => {
+            handle_mouse(mut s, btn, x, y, press)
+            return
+        },
+        Key.F1 => {
+            s.searching = false
+            set_tab(mut s, 0)
+            return
+        },
+        Key.F2 => {
+            s.searching = false
+            set_tab(mut s, 1)
+            return
+        },
+        Key.F3 => {
+            s.searching = false
+            set_tab(mut s, 2)
+            return
+        },
+        _ => {},
+    }
+    if s.searching {
+        handle_search_key(mut s, key)
+        return
+    }
+    if s.tab != 0 && handle_view_key(mut s, key) { return }
+    match key {
+        Key.Char(c) => {
+            if c == 113u32 { s.quit = true }
+            else if c == 106u32 { move_or_scroll(mut s, true) }
+            else if c == 107u32 { move_or_scroll(mut s, false) }
+            else if c == 103u32 { jump(mut s, false) }
+            else if c == 71u32 { jump(mut s, true) }
+            else if c == 47u32 {
+                s.tab = 0
+                s.searching = true
+            }
+            else if c == 115u32 { toggle_sort(mut s) }
+            else if c == 97u32 {
+                s.anim_enabled = !s.anim_enabled
+                if !s.anim_enabled { s.flash_ticks = 0 }
+            }
+            else if c == 63u32 { s.help = true }
+            else if c == 49u32 { set_filter(mut s, Severity.High) }
+            else if c == 50u32 { set_filter(mut s, Severity.Med) }
+            else if c == 51u32 { set_filter(mut s, Severity.Low) }
+            else if c == 48u32 {
+                s.query = ""
+                set_filter(mut s, s.base_severity)
+            }
+            else if c == 93u32 || c == 118u32 { set_tab(mut s, (s.tab + 1) % TAB_COUNT) }
+            else if c == 91u32 { set_tab(mut s, (s.tab + TAB_COUNT - 1) % TAB_COUNT) }
+        },
+        Key.Down => move_or_scroll(mut s, true),
+        Key.Up => move_or_scroll(mut s, false),
+        Key.PageDown => page_move(mut s, true),
+        Key.PageUp => page_move(mut s, false),
+        Key.CtrlD => half_move(mut s, true),
+        Key.CtrlU => half_move(mut s, false),
+        Key.Tab => s.focus_detail = !s.focus_detail,
+        Key.Esc => {
+            if s.query.len() > 0 {
+                s.query = ""
+                s.selected = 0
+                s.offset = 0
+                clamp_selection(mut s)
+            }
+        },
+        Key.Enter => {},
+        Key.Backspace => {},
+        Key.Left => s.focus_detail = false,
+        Key.Right => s.focus_detail = true,
+        Key.CtrlC => s.quit = true,
+        Key.F1 => {},
+        Key.F2 => {},
+        Key.F3 => {},
+        Key.Mouse { .. } => {},
+        Key.Other => {},
+    }
+}
+
+// ---------------------------------------------------------------- views (tabs)
+
+pub const TAB_COUNT: u64 = 3
+priv const NO_ITEM: u64 = 1_000_000_000
+
+/// Rows of the full-width Heatmap / Secrets panel content at a terminal height.
+pub fn panel_rows(height: u64) -> u64 {
+    if height > 6 { height - 6 } else { 1 }
+}
+
+priv fn clamp_w(w: u64) -> u64 { if w < 20 { 20 } else { w } }
+priv fn clamp_h(h: u64) -> u64 { if h < 8 { 8 } else { h } }
+
+priv fn view_sel(s: TuiState) -> u64 {
+    if s.tab == 1 { s.heat_sel } else { s.vault_sel }
+}
+
+priv fn view_stored_offset(s: TuiState) -> u64 {
+    if s.tab == 1 { s.heat_off } else { s.vault_off }
+}
+
+/// Number of selectable items in the active Heatmap or Secrets view.
+pub fn view_count(s: TuiState) -> u64 {
+    if s.tab == 1 { return rule_catalog().len() + host_stats(s).len() }
+    if s.tab == 2 { return vault_items(s).len() }
+    0
+}
+
+/// Scroll offset that keeps every line of the selected item on screen.
+priv fn fit_view_offset(lines: Vec<VLine>, sel: u64, stored: u64, rows: u64) -> u64 {
+    let first = NO_ITEM
+    let last: u64 = 0
+    let i: u64 = 0
+    for l in lines {
+        if l.item == sel {
+            if first == NO_ITEM { first = i }
+            last = i
+        }
+        i = i + 1
+    }
+    let total = lines.len()
+    let max_off = if total > rows { total - rows } else { 0 }
+    let o = std.num.min(stored, max_off)
+    if first == NO_ITEM { return o }
+    if sel == 0 && last < rows { return 0 }
+    if last >= o + rows { o = last + 1 - rows }
+    if first < o { o = first }
+    o
+}
+
+priv fn sync_view_offset(mut s: TuiState) {
+    if s.tab == 0 { return }
+    let w = clamp_w(s.view_width)
+    let h = clamp_h(s.view_height)
+    let o = fit_view_offset(view_lines(s, w - 2), view_sel(s), view_stored_offset(s), panel_rows(h))
+    if s.tab == 1 { s.heat_off = o } else { s.vault_off = o }
+}
+
+priv fn set_view_sel(mut s: TuiState, next: u64) {
+    let n = view_count(s)
+    let v = if n == 0 { 0 } else { std.num.min(next, n - 1) }
+    let before = view_sel(s)
+    if s.tab == 1 { s.heat_sel = v } else if s.tab == 2 { s.vault_sel = v }
+    if v != before { flash(mut s) }
+    sync_view_offset(mut s)
+}
+
+/// Switches the active view, keeping each view's own selection.
+pub fn set_tab(mut s: TuiState, t: u64) {
+    let next = t % TAB_COUNT
+    let changed = next != s.tab
+    s.tab = next
+    if next != 0 { set_view_sel(mut s, view_sel(s)) }
+    if changed { flash(mut s) }
+}
+
+/// Keys for the Heatmap and Secrets views. Returns false for keys the global handler owns.
+priv fn handle_view_key(mut s: TuiState, key: Key) -> bool {
+    let n = view_count(s)
+    let sel = view_sel(s)
+    let page = page_step(s)
+    let up1 = if sel > 0 { sel - 1 } else { 0 }
+    let next = sel
+    match key {
+        Key.Char(c) => {
+            if c == 106u32 { next = sel + 1 }
+            else if c == 107u32 { next = up1 }
+            else if c == 103u32 { next = 0 }
+            else if c == 71u32 { next = if n > 0 { n - 1 } else { 0 } }
+            else { return false }
+        },
+        Key.Down => next = sel + 1,
+        Key.Up => next = up1,
+        Key.PageDown => next = sel + page,
+        Key.PageUp => next = if sel > page { sel - page } else { 0 },
+        Key.CtrlD => next = sel + std.num.max(page / 2, 1),
+        Key.CtrlU => next = if sel > std.num.max(page / 2, 1) { sel - std.num.max(page / 2, 1) } else { 0 },
+        Key.Enter => {
+            view_jump(mut s)
+            return true
+        },
+        Key.Esc => {
+            set_tab(mut s, 0)
+            return true
+        },
+        Key.Tab => return true,
+        Key.Left => return true,
+        Key.Right => return true,
+        _ => return false,
+    }
+    set_view_sel(mut s, next)
+    true
+}
+
+priv fn index_of(v: Vec<u64>, x: u64) -> Option<u64> {
+    let i: u64 = 0
+    for e in v {
+        if e == x { return Option.Some(i) }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// Opens Traffic searching for a rule id or host so only matching entries show.
+pub fn jump_query(mut s: TuiState, q: str) {
+    s.tab = 0
+    s.searching = false
+    s.query = q.clone()
+    s.focus_detail = false
+    s.selected = 0
+    s.offset = 0
+    s.detail_scroll = 0
+    if visible_indices(s).len() == 0 && s.min_severity.rank() > 0 { s.min_severity = Severity.Low }
+    clamp_selection(mut s)
+    flash(mut s)
+}
+
+/// Opens Traffic on one entry (position in `entries`) with the Inspector focused.
+pub fn jump_entry(mut s: TuiState, pos: u64) {
+    s.tab = 0
+    s.searching = false
+    if index_of(visible_indices(s), pos) is .None {
+        s.query = ""
+        s.min_severity = Severity.Low
+    }
+    s.selected = index_of(visible_indices(s), pos) ?? 0
+    s.offset = 0
+    s.detail_scroll = 0
+    s.focus_detail = true
+    clamp_selection(mut s)
+    flash(mut s)
+}
+
+priv fn view_jump(mut s: TuiState) {
+    if s.tab == 1 {
+        let rules = rule_catalog()
+        if s.heat_sel < rules.len() {
+            let id = rules[s.heat_sel].0.clone()
+            jump_query(mut s, id)
+            return
+        }
+        let hosts = host_stats(s)
+        let hi = s.heat_sel - rules.len()
+        if hi < hosts.len() {
+            let host = hosts[hi].host.clone()
+            jump_query(mut s, host)
+        }
+    } else if s.tab == 2 {
+        let items = vault_items(s)
+        if s.vault_sel < items.len() {
+            let pos = items[s.vault_sel].pos
+            jump_entry(mut s, pos)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- mouse
+
+/// Applies one SGR mouse report (1-based cell coordinates) using the last known terminal size.
+priv fn handle_mouse(mut s: TuiState, btn: u64, x: u64, y: u64, press: bool) {
+    if !press || x == 0 || y == 0 { return }
+    let w = clamp_w(s.view_width)
+    let h = clamp_h(s.view_height)
+    let cx = x - 1
+    let cy = y - 1
+    if btn == 64 || btn == 65 {
+        mouse_wheel(mut s, btn == 65, cx, cy, w, h)
+        return
+    }
+    if btn != 0 { return }
+    if cy == 0 {
+        let hit = NO_ITEM
+        let i: u64 = 0
+        for sp in tab_spans(s, w) {
+            if cx >= sp.0 && cx < sp.1 { hit = i }
+            i = i + 1
+        }
+        if hit != NO_ITEM { set_tab(mut s, hit) }
+        return
+    }
+    if s.tab == 0 {
+        let top = 3 + scope_rows(h)
+        let body = body_rows(h)
+        let (lw, rw) = pane_widths(w)
+        if cy < top || cy > top + body + 1 { return }
+        if cx < lw || rw == 0 {
+            s.focus_detail = false
+            if cy > top && cy <= top + body {
+                let vis = visible_indices(s)
+                let vi = traffic_offset(s, body) + (cy - top - 1)
+                if vi < vis.len() {
+                    let before = s.selected
+                    s.selected = vi
+                    if vi != before { s.detail_scroll = 0 }
+                    clamp_selection(mut s)
+                    if s.selected != before { flash(mut s) }
+                }
+            }
+        } else {
+            s.focus_detail = true
+        }
+        return
+    }
+    let rows = panel_rows(h)
+    if cy < 4 || cy >= 4 + rows { return }
+    let lines = view_lines(s, w - 2)
+    let off = fit_view_offset(lines, view_sel(s), view_stored_offset(s), rows)
+    let li = off + (cy - 4)
+    if li >= lines.len() { return }
+    let item = lines[li].item
+    if item == NO_ITEM { return }
+    if item == view_sel(s) { view_jump(mut s) } else { set_view_sel(mut s, item) }
+}
+
+priv fn mouse_wheel(mut s: TuiState, down: bool, cx: u64, cy: u64, w: u64, h: u64) {
+    if s.tab == 0 {
+        let (lw, rw) = pane_widths(w)
+        let top = 3 + scope_rows(h)
+        let in_panes = cy > top && cy <= top + body_rows(h)
+        let over_detail = if in_panes { rw > 0 && cx >= lw } else { s.focus_detail }
+        if over_detail {
+            if down { s.detail_scroll = s.detail_scroll + 3 }
+            else { s.detail_scroll = if s.detail_scroll > 3 { s.detail_scroll - 3 } else { 0 } }
+        } else {
+            move_selection(mut s, down, 1)
+        }
+        return
+    }
+    let sel = view_sel(s)
+    set_view_sel(mut s, if down { sel + 1 } else if sel > 0 { sel - 1 } else { 0 })
+}
+
+priv fn move_or_scroll(mut s: TuiState, down: bool) {
+    if s.focus_detail {
+        if down { s.detail_scroll = s.detail_scroll + 1 }
+        else if s.detail_scroll > 0 { s.detail_scroll = s.detail_scroll - 1 }
+    } else {
+        move_selection(mut s, down, 1)
+    }
+}
+
+priv fn jump(mut s: TuiState, bottom: bool) {
+    if s.focus_detail {
+        if bottom { s.detail_scroll = 1_000_000 } else { s.detail_scroll = 0 }
+        return
+    }
+    let vis = visible_indices(s)
+    let before = s.selected
+    if bottom && vis.len() > 0 { s.selected = vis.len() - 1 } else { s.selected = 0 }
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+    if s.selected != before { flash(mut s) }
+}
+
+priv fn set_filter(mut s: TuiState, min: Severity) {
+    s.min_severity = min
+    s.selected = 0
+    s.offset = 0
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+}
+
+/// Advances the animation clock by one tick (~60 ms). Pure state change.
+pub fn advance_tick(mut s: TuiState) {
+    s.tick = s.tick + 1
+    if s.flash_ticks > 0 { s.flash_ticks = s.flash_ticks - 1 }
+    if s.intro_ticks > 0 { s.intro_ticks = s.intro_ticks - 1 }
+}
+// ---------------------------------------------------------------- rendering
+
+/// A piece of a rendered line with its own color and optional background.
+pub struct Seg {
+    pub text: str,
+    pub color: str,
+    pub bold: bool,
+    pub bg: str,
+}
+
+pub fn seg(text: str, color: str) -> Seg { Seg { text: text.clone(), color: color.clone(), bold: false, bg: "" } }
+pub fn seg_bold(text: str, color: str) -> Seg { Seg { text: text.clone(), color: color.clone(), bold: true, bg: "" } }
+pub fn seg_pill(text: str, color: str, bg_rgb: str) -> Seg { Seg { text: text.clone(), color: color.clone(), bold: true, bg: bg_rgb.clone() } }
+
+priv fn segs_width(segs: Vec<Seg>) -> u64 {
+    let w: u64 = 0
+    for s in segs { w = w + width_of(s.text) }
+    w
+}
+
+/// Paints segments on a background, clipped and padded to exactly `width` columns.
+priv fn paint_segs(segs: Vec<Seg>, width: u64, bg_rgb: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(bg(bg_rgb))
+    let used: u64 = 0
+    for s in segs {
+        if used >= width { break }
+        let t = clip(s.text, width - used)
+        used = used + width_of(t)
+        if s.bg.len() > 0 { out.push_str(bg(s.bg)) }
+        if s.bold { out.push_str("\x1b[1m") }
+        out.push_str(fg(s.color))
+        out.push_str(t)
+        if s.bold { out.push_str("\x1b[22m") }
+        if s.bg.len() > 0 { out.push_str(bg(bg_rgb)) }
+    }
+    if used < width { out.push_str(spaces(width - used)) }
+    out.push_str(RESET)
+    out.to_str() ?? ""
+}
+
+priv fn status_color(status: i64) -> str {
+    if status >= 500 { NEON_PINK }
+    else if status >= 400 { NEON_AMBER }
+    else if status >= 300 { NEON_CYAN }
+    else if status >= 200 { NEON_GREEN }
+    else { NEON_MUTED }
+}
+
+priv fn badge_text(e: TuiEntry, min: Severity) -> str {
+    if entry_top_severity(e, min) is .Some(t) { t.upper() } else { "OK" }
+}
+
+/// Breathing level in 0..100 for the HIGH pulse (triangle wave over 32 ticks).
+priv fn breath(tick: u64) -> u64 {
+    let p = tick % 32
+    let up = if p < 16 { p } else { 32 - p }
+    55 + up * 45 / 16
+}
+
+/// Foreground for a severity label, breathing for HIGH while animations run.
+priv fn sev_fg(s: TuiState, label: str) -> str {
+    let (f, _) = pill_colors(label)
+    if label == "HIGH" && s.anim_enabled { lerp_rgb(NEON_HIGH_BG, NEON_PINK, breath(s.tick), 100) } else { f }
+}
+
+priv fn pill_seg(s: TuiState, label: str, text: str) -> Seg {
+    let (_, b) = pill_colors(label)
+    seg_pill(text, sev_fg(s, label), b)
+}
+
+/// Intro progress 0..6 where 6 means finished.
+priv fn intro_progress(s: TuiState) -> u64 {
+    if !s.anim_enabled { return 6 }
+    6 - std.num.min(s.intro_ticks.to_u64(), 6)
+}
+
+// ---------------------------------------------------------------- header
+
+/// Vein pulse strip: a heartbeat travelling left to right.
+priv fn pulse_strip(s: TuiState, high: u64, clean: bool, n: u64) -> Vec<Seg> {
+    let glyphs: Vec<str> = ["⣀", "⣤", "⣶", "⣿"]
+    let out: Vec<Seg> = []
+    let cycle = n + 6
+    let head = if s.anim_enabled { (s.tick * 2) % cycle } else { n / 2 }
+    let intro = intro_progress(s)
+    for i in 0..n {
+        let d = if head >= i { head - i } else { cycle }
+        let level = if d == 0 { 3 } else if d == 1 { 2 } else if d <= 3 { 1 } else { 0 }
+        let bright = if d == 0 { 100 } else if d == 1 { 80 } else if d <= 3 { 55 } else { 30 }
+        let drift = if s.anim_enabled { s.tick } else { 0 }
+        let base = if clean { calm_gradient(i * 3 + drift, 36) }
+            else if high > 0 { lerp_rgb(NEON_PURPLE, NEON_PINK, i * 100 / std.num.max(n - 1, 1), 100) }
+            else { neon_gradient(i * 3 + drift, 36) }
+        let shown = intro >= 6 || i * 6 / std.num.max(n, 1) < intro
+        if shown {
+            out.push(seg(glyphs[level], dim_rgb(base, bright, 100)))
+        } else {
+            out.push(seg(" ", NEON_BG))
+        }
+    }
+    out
+}
+
+priv fn risk_bar(s: TuiState, c: ReportCounts, width: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    if c.total == 0 {
+        for _ in 0..width { out.push(seg("░", NEON_GREEN)) }
+        return out
+    }
+    let high = c.high * width / c.total
+    let med = c.med * width / c.total
+    let low = c.low * width / c.total
+    let used = high + med + low
+    if used < width {
+        if c.high > 0 { high = high + (width - used) }
+        else if c.med > 0 { med = med + (width - used) }
+        else { low = low + (width - used) }
+    }
+    let intro = intro_progress(s)
+    let filled = if intro >= 6 { width } else { width * intro / 6 }
+    let i: u64 = 0
+    for _ in 0..high {
+        out.push(seg(if i < filled { "▓" } else { "░" }, if i < filled { NEON_PINK } else { NEON_DIVIDER }))
+        i = i + 1
+    }
+    for _ in 0..med {
+        out.push(seg(if i < filled { "▒" } else { "░" }, if i < filled { NEON_AMBER } else { NEON_DIVIDER }))
+        i = i + 1
+    }
+    for _ in 0..low {
+        out.push(seg("░", if i < filled { NEON_LOW } else { NEON_DIVIDER }))
+        i = i + 1
+    }
+    while out.len() < width {
+        out.push(seg("░", NEON_DIVIDER))
+    }
+    out
+}
+
+/// Header: brand, vein pulse, file, entries, tinted pills, risk bar, filter and sort (3 rows).
+priv fn header_lines(s: TuiState, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if width < 4 {
+        rows.push(paint_segs([seg(repeat_str(" ", width), NEON_BG)], width, NEON_BG))
+        rows.push(paint_segs([seg("v3in", NEON_CYAN)], width, NEON_BG))
+        rows.push(paint_segs([seg(repeat_str(" ", width), NEON_BG)], width, NEON_BG))
+        return rows
+    }
+    let inner = width - 2
+    let border = NEON_DIM_PURPLE
+    let bottom: Vec<Seg> = [seg("╰", border), seg(repeat_str("─", inner), border), seg("╯", border)]
+    let c = total_counts(s)
+    let body: Vec<Seg> = []
+    body.push(seg_bold("◈ ", NEON_PURPLE))
+    body.push(seg_bold("v3in", NEON_CYAN))
+    let body_w = if inner >= 2 { inner - 2 } else { 0 }
+    // Optional pieces are added only while the whole header still fits the inner width.
+    let file_part: Vec<Seg> = [seg("  ", NEON_TEXT), seg(clip(s.file, 32), NEON_TEXT), seg(" (${s.format})", NEON_MUTED)]
+    let count_part: Vec<Seg> = [seg("  ${s.entries.len()} entries", NEON_MUTED)]
+    let pills: Vec<Seg> = [seg("   ", NEON_TEXT)]
+    if c.high > 0 {
+        if s.anim_enabled {
+            pills.push(seg(if (s.tick % 32) < 16 { "◉" } else { "●" }, sev_fg(s, "HIGH")))
+        } else {
+            pills.push(seg("●", NEON_PINK))
+        }
+    }
+    pills.push(pill_seg(s, "HIGH", " HIGH ${c.high} "))
+    pills.push(seg(" ", NEON_TEXT))
+    pills.push(pill_seg(s, "MED", " MED ${c.med} "))
+    pills.push(seg(" ", NEON_TEXT))
+    pills.push(pill_seg(s, "LOW", " LOW ${c.low} "))
+    if c.total == 0 {
+        pills.push(seg(" ", NEON_TEXT))
+        pills.push(pill_seg(s, "OK", " CLEAN "))
+    }
+    let filt: Vec<Seg> = [seg("   filter: ", NEON_MUTED)]
+    if s.min_severity is .Low { filt.push(seg("all", NEON_TEXT)) }
+    else { filt.push(seg_bold("${s.min_severity.label()}+", severity_color(s.min_severity))) }
+    if s.query.len() > 0 {
+        filt.push(seg("  search: ", NEON_MUTED))
+        filt.push(seg_bold("\"${clip(s.query, 16)}\"", NEON_CYAN))
+        filt.push(seg(" (${visible_indices(s).len()} shown)", NEON_MUTED))
+    } else if s.min_severity.rank() > 0 {
+        filt.push(seg(" (${visible_indices(s).len()} shown)", NEON_MUTED))
+    }
+    let sort_part: Vec<Seg> = [seg("  sort: ", NEON_MUTED), seg(if s.sort_risk { "risk" } else { "order" }, NEON_TEXT)]
+    let pulse: Vec<Seg> = [seg(" ", NEON_TEXT)]
+    for p in pulse_strip(s, c.high, c.total == 0, 10) { pulse.push(p.clone()) }
+    let bar: Vec<Seg> = [seg("  ", NEON_TEXT)]
+    for p in risk_bar(s, c, 8) { bar.push(p.clone()) }
+
+    // Priority: brand, pills, file, filter, sort, entry count, risk bar, pulse.
+    let used = segs_width(body) + segs_width(pills)
+    let show_file = used + segs_width(file_part) <= body_w
+    if show_file { used = used + segs_width(file_part) }
+    let show_filter = used + segs_width(filt) <= body_w
+    if show_filter { used = used + segs_width(filt) }
+    let show_sort = used + segs_width(sort_part) <= body_w
+    if show_sort { used = used + segs_width(sort_part) }
+    let show_count = show_file && used + segs_width(count_part) <= body_w
+    if show_count { used = used + segs_width(count_part) }
+    let show_bar = used + segs_width(bar) <= body_w
+    if show_bar { used = used + segs_width(bar) }
+    let show_pulse = show_file && used + segs_width(pulse) <= body_w
+
+    if show_pulse {
+        for p in pulse { body.push(p.clone()) }
+    }
+    if show_file {
+        for p in file_part { body.push(p.clone()) }
+    }
+    if show_count {
+        for p in count_part { body.push(p.clone()) }
+    }
+    for p in pills { body.push(p.clone()) }
+    if show_bar {
+        for p in bar { body.push(p.clone()) }
+    }
+    if show_filter {
+        for p in filt { body.push(p.clone()) }
+    }
+    if show_sort {
+        for p in sort_part { body.push(p.clone()) }
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str(bg(NEON_BG))
+    line.push_str(fg(border))
+    line.push_str("│ ")
+    line.push_str(RESET)
+    line.push_str(paint_segs(body, body_w, NEON_BG))
+    line.push_str(bg(NEON_BG))
+    line.push_str(fg(border))
+    line.push_str(" │")
+    line.push_str(RESET)
+    rows.push(tab_strip_row(s, width))
+    rows.push(line.to_str() ?? "")
+    rows.push(paint_segs(bottom, width, NEON_BG))
+    rows
+}
+
+// ---------------------------------------------------------------- panes
+
+priv fn pane_widths(width: u64) -> (u64, u64) {
+    if width < 8 { return (width, 0) }
+    let left = if width >= 120 { width / 2 } else if width >= 90 { width * 52 / 100 } else { width * 48 / 100 }
+    if width - left < 24 { left = if width > 24 { width - 24 } else { width / 2 } }
+    (left, width - left)
+}
+
+priv fn border_color(active: bool) -> str {
+    if active { NEON_CYAN } else { NEON_DIM_PURPLE }
+}
+
+/// Top border of a pane: ╭─ ● Title ─────╮. The focused pane gets a living gradient with a glint.
+priv fn pane_top(s: TuiState, title: str, w: u64, active: bool, accent: str) -> str {
+    let color = border_color(active)
+    if w < 2 { return paint_segs([seg(repeat_str("─", w), color)], w, NEON_BG) }
+    let inner = w - 2
+    let label = clip(" $title ", inner)
+    let rest = inner - width_of(label)
+    let lead = if rest > 0 { 1 } else { 0 }
+    let title_color = if active { accent } else { NEON_PURPLE }
+    let segs: Vec<Seg> = [seg("╭", color), seg(repeat_str("─", lead), color), seg_bold(label, title_color)]
+    let tail = rest - lead
+    if active && s.anim_enabled && tail > 0 {
+        let span = std.num.max(tail * 2, 12)
+        let glint = s.tick % (tail + 8)
+        for i in 0..tail {
+            let base = neon_gradient(i * span / tail + s.tick, span)
+            let d = if glint >= i { glint - i } else { tail + 8 }
+            let col = if d == 0 { lerp_rgb(base, NEON_WHITE, 80, 100) } else if d == 1 { lerp_rgb(base, NEON_WHITE, 45, 100) } else if d == 2 { lerp_rgb(base, NEON_WHITE, 20, 100) } else { base }
+            segs.push(seg("─", col))
+        }
+    } else if active && tail > 0 {
+        let span = std.num.max(tail * 2, 12)
+        for i in 0..tail { segs.push(seg("─", neon_gradient(i * span / tail, span))) }
+    } else {
+        segs.push(seg(repeat_str("─", tail), color))
+    }
+    segs.push(seg("╮", color))
+    paint_segs(segs, w, NEON_BG)
+}
+
+priv fn pane_bottom(w: u64, color: str, note: str) -> str {
+    if w < 2 { return paint_segs([seg(repeat_str("─", w), color)], w, NEON_BG) }
+    let inner = w - 2
+    let label = clip(note, if inner > 2 { inner - 2 } else { 0 })
+    let lw = width_of(label)
+    let tail = if lw > 0 { 1 } else { 0 }
+    let fill = if inner > lw + tail { inner - lw - tail } else { 0 }
+    let segs: Vec<Seg> = [seg("╰", color), seg(repeat_str("─", fill), color)]
+    if lw > 0 {
+        segs.push(seg(label, NEON_MUTED))
+        segs.push(seg("─", color))
+    }
+    segs.push(seg("╯", color))
+    paint_segs(segs, w, NEON_BG)
+}
+
+priv fn pane_row(content: Vec<Seg>, w: u64, color: str, row_bg: str) -> str {
+    if w < 2 { return paint_segs(content, w, row_bg) }
+    let inner = w - 2
+    let out = std.bytes.Bytes.new()
+    out.push_str(bg(NEON_BG))
+    out.push_str(fg(color))
+    out.push_str("│")
+    out.push_str(RESET)
+    out.push_str(paint_segs(content, inner, row_bg))
+    out.push_str(bg(NEON_BG))
+    out.push_str(fg(color))
+    out.push_str("│")
+    out.push_str(RESET)
+    out.to_str() ?? ""
+}
+
+priv fn center_segs(text: str, color: str, inner: u64) -> Vec<Seg> {
+    let t = clip(text, inner)
+    let pad = if inner > width_of(t) { (inner - width_of(t)) / 2 } else { 0 }
+    [seg(spaces(pad), color), seg(t, color)]
+}
+
+priv fn list_row(s: TuiState, e: TuiEntry, selected: bool, inner: u64) -> Vec<Seg> {
+    let segs: Vec<Seg> = []
+    segs.push(seg(if selected { "▌" } else { " " }, NEON_CYAN))
+    segs.push(seg(pad_num(e.index, 4), if selected { NEON_CYAN } else { NEON_MUTED }))
+    segs.push(seg(" ", NEON_TEXT))
+    segs.push(seg_bold(fit(e.method, 6), method_color(e.method)))
+    segs.push(seg(" ", NEON_TEXT))
+    let st = if e.status > 0 { "${e.status}" } else { "-" }
+    segs.push(seg(fit(st, 3), status_color(e.status)))
+    segs.push(seg(" ", NEON_TEXT))
+    let badge = badge_text(e, s.min_severity)
+    let n = count_at_least(e, s.min_severity)
+    let tail_w: u64 = 10
+    let fixed: u64 = 1 + 4 + 1 + 6 + 1 + 3 + 1
+    let url_w = if inner > fixed + tail_w + 1 { inner - fixed - tail_w } else { 1 }
+    segs.push(seg(fit(e.url, url_w), if selected { NEON_TEXT } else { "190;184;205" }))
+    segs.push(seg(" ", NEON_TEXT))
+    segs.push(pill_seg(s, badge, fit(" $badge ", 6)))
+    if n > 0 { segs.push(seg(pad_num(n, 3), NEON_MUTED)) } else { segs.push(seg("   ", NEON_MUTED)) }
+    segs
+}
+
+// ---------------------------------------------------------------- word wrap
+
+priv struct Glyph {
+    ch: str,
+    w: u64,
+    color: str,
+    bold: bool,
+    bg: str,
+}
+
+priv fn glyphs_of(segs: Vec<Seg>) -> Vec<Glyph> {
+    let out: Vec<Glyph> = []
+    for s in segs {
+        for c in std.text.chars(s.text) {
+            let cw = std.text.char_width(c)
+            out.push(Glyph { ch: std.text.from_scalar(c), w: cw, color: s.color.clone(), bold: s.bold, bg: s.bg.clone() })
+        }
+    }
+    out
+}
+
+priv fn glyphs_to_segs(gs: Vec<Glyph>) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    for g in gs {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if out[last].color == g.color && out[last].bold == g.bold && out[last].bg == g.bg {
+                out[last].text = "${out[last].text}${g.ch}"
+                continue
+            }
+        }
+        out.push(Seg { text: g.ch.clone(), color: g.color.clone(), bold: g.bold, bg: g.bg.clone() })
+    }
+    out
+}
+
+priv fn break_after(ch: str) -> bool {
+    ch == " " || ch == "/" || ch == "?" || ch == "&" || ch == "=" || ch == "," || ch == ";" || ch == "-"
+}
+
+/// Greedy word wrap of styled glyphs. Continuation lines are indented by `hang`.
+priv fn wrap_segs(segs: Vec<Seg>, width: u64, hang: u64) -> Vec<Vec<Seg>> {
+    let gs = glyphs_of(segs)
+    let lines: Vec<Vec<Seg>> = []
+    let w = if width == 0 { 1 } else { width }
+    let hang_w = if hang + 6 > w { 0 } else { hang }
+    let start: u64 = 0
+    let first = true
+    while start < gs.len() {
+        let avail = if first { w } else { w - hang_w }
+        let used: u64 = 0
+        let i = start
+        let brk = start
+        while i < gs.len() {
+            let gw = gs[i].w
+            if used + gw > avail && i > start { break }
+            used = used + gw
+            i = i + 1
+            if break_after(gs[i - 1].ch) { brk = i }
+        }
+        let end = i
+        if end < gs.len() && brk > start && brk < end { end = brk }
+        let piece: Vec<Glyph> = []
+        for k in start..end { piece.push(gs[k].clone()) }
+        while piece.len() > 1 && piece[piece.len() - 1].ch == " " && end < gs.len() {
+            piece.truncate(piece.len() - 1)
+        }
+        let line: Vec<Seg> = []
+        if !first && hang_w > 0 { line.push(seg(spaces(hang_w), NEON_TEXT)) }
+        for sg in glyphs_to_segs(piece) { line.push(sg.clone()) }
+        lines.push(line)
+        let next = end
+        if next <= start { next = start + 1 }
+        start = next
+        while start < gs.len() && gs[start].ch == " " { start = start + 1 }
+        first = false
+    }
+    if lines.len() == 0 { lines.push([]) }
+    lines
+}
+
+priv fn divider(width: u64) -> Vec<Seg> {
+    [seg(repeat_str("─", width), NEON_DIVIDER)]
+}
+
+/// Accent color, brightened briefly after a selection change.
+priv fn flash_accent(s: TuiState, base: str) -> str {
+    if s.flash_ticks == 0 || !s.anim_enabled { return base.clone() }
+    lerp_rgb(base, "210;250;255", s.flash_ticks.to_u64() * 22, 100)
+}
+
+priv fn push_prefixed(mut lines: Vec<Vec<Seg>>, prefix: Vec<Seg>, body: Vec<Seg>, width: u64) {
+    let pw = segs_width(prefix)
+    if pw + 4 >= width {
+        // A prefix wider than the pane (long header names) wraps instead of overflowing.
+        if pw > width {
+            for wl in wrap_segs(prefix, width, 2) { lines.push(wl.clone()) }
+        } else {
+            lines.push(prefix.clone())
+        }
+        let indent = if width > 8 { 4 } else { 0 }
+        for wl in wrap_segs(body, width - indent, 0) {
+            let row: Vec<Seg> = []
+            if indent > 0 { row.push(seg(spaces(indent), NEON_TEXT)) }
+            for g in wl { row.push(g.clone()) }
+            lines.push(row)
+        }
+        return
+    }
+    let wrapped = wrap_segs(body, width - pw, 0)
+    let m: u64 = 0
+    for wl in wrapped {
+        let row: Vec<Seg> = []
+        if m == 0 {
+            for p in prefix { row.push(p.clone()) }
+        } else {
+            row.push(seg(spaces(pw), NEON_TEXT))
+        }
+        for g in wl { row.push(g.clone()) }
+        lines.push(row)
+        m = m + 1
+    }
+}
+
+/// Pushes a fixed-format line, wrapping it when it is wider than `width`.
+priv fn push_fit(mut lines: Vec<Vec<Seg>>, segs: Vec<Seg>, width: u64) {
+    if segs_width(segs) <= width {
+        lines.push(segs.clone())
+        return
+    }
+    if width == 0 {
+        lines.push([])
+        return
+    }
+    for wl in wrap_segs(segs, width, 2) { lines.push(wl.clone()) }
+}
+
+/// Detail lines for one entry, wrapped to `width` columns with hanging indents.
+pub fn detail_lines(s: TuiState, e: TuiEntry, width: u64) -> Vec<Vec<Seg>> {
+    let lines: Vec<Vec<Seg>> = []
+    let head: Vec<Seg> = [seg("${e.url}", flash_accent(s, NEON_TEXT))]
+    let prefix: Vec<Seg> = [seg_bold("${e.method} ", flash_accent(s, method_color(e.method)))]
+    push_prefixed(mut lines, prefix, head, width)
+    let st = if e.status > 0 { "${e.status}" } else { "no status" }
+    let badge = badge_text(e, Severity.Low)
+    push_fit(mut lines, [seg("status ", NEON_MUTED), seg_bold(st, status_color(e.status)), seg("   entry #${e.index}", NEON_MUTED), seg("   ", NEON_MUTED), pill_seg(s, badge, " $badge ")], width)
+    lines.push(divider(width))
+    let shown = count_at_least(e, Severity.Low)
+    push_fit(mut lines, [seg("▪ ", flash_accent(s, NEON_CYAN)), seg_bold("Findings ($shown)", NEON_CYAN)], width)
+    if shown == 0 {
+        push_fit(mut lines, [seg("  no findings for this entry", NEON_GREEN)], width)
+    }
+    for f in e.findings {
+        let label = f.severity.upper()
+        let fp: Vec<Seg> = [seg("  ", NEON_TEXT), pill_seg(s, label, " $label "), seg(" ", NEON_TEXT), seg_bold("[${f.id}]", NEON_PURPLE), seg(" ", NEON_TEXT)]
+        push_prefixed(mut lines, fp, [seg(f.message, NEON_TEXT)], width)
+        if f.evidence.len() > 0 {
+            let ep: Vec<Seg> = [seg("      evidence: ", NEON_MUTED)]
+            push_prefixed(mut lines, ep, [seg(f.evidence, NEON_AMBER)], width)
+        }
+    }
+    lines.push(divider(width))
+    push_fit(mut lines, [seg("▪ ", NEON_PURPLE), seg_bold("Response headers (${e.response_headers.len()})", NEON_CYAN)], width)
+    if e.response_headers.len() == 0 { push_fit(mut lines, [seg("  none", NEON_MUTED)], width) }
+    for h in e.response_headers {
+        push_prefixed(mut lines, [seg("  ${h.name}: ", NEON_LOW)], [seg(h.value, NEON_TEXT)], width)
+    }
+    lines.push(divider(width))
+    push_fit(mut lines, [seg("▪ ", NEON_PURPLE), seg_bold("Request headers (${e.request_headers.len()})", NEON_CYAN)], width)
+    if e.request_headers.len() == 0 { push_fit(mut lines, [seg("  none", NEON_MUTED)], width) }
+    for h in e.request_headers {
+        push_prefixed(mut lines, [seg("  ${h.name}: ", NEON_LOW)], [seg(h.value, NEON_TEXT)], width)
+    }
+    lines
+}
+
+// ---------------------------------------------------------------- cyberdeck data
+
+/// One rendered line of a Heatmap or Secrets view; `item` is the selectable item it belongs to.
+priv struct VLine {
+    segs: Vec<Seg>,
+    item: u64,
+}
+
+priv fn vline(segs: Vec<Seg>, item: u64) -> VLine { VLine { segs: segs.clone(), item } }
+
+/// Every rule family v3in knows, with a short description.
+pub fn rule_catalog() -> Vec<(str, str)> {
+    [
+        ("SEC-001", "sensitive query parameter in URL"),
+        ("SEC-002", "secret or token leaked in traffic"),
+        ("CORS-001", "wildcard origin with credentials"),
+        ("CORS-002", "reflected origin with credentials"),
+        ("CKY-001", "weak cookie flags"),
+        ("HDR-001", "missing or weak Content-Security-Policy"),
+        ("HDR-002", "missing Strict-Transport-Security"),
+        ("HDR-003", "missing X-Content-Type-Options nosniff"),
+        ("HDR-004", "missing Referrer-Policy"),
+        ("INF-001", "verbose server or framework banner"),
+    ]
+}
+
+pub struct RuleStat {
+    pub id: str,
+    pub desc: str,
+    pub count: u64,
+    /// 0 when the rule has no hits, else severity rank + 1.
+    pub top: u64,
+}
+
+pub struct HostStat {
+    pub host: str,
+    pub entries: u64,
+    pub high: u64,
+    pub med: u64,
+    pub low: u64,
+}
+
+pub struct VaultItem {
+    pub pos: u64,
+    pub group: u64,
+    pub finding: Finding,
+}
+
+/// Hit count and highest severity per rule family across the whole capture.
+pub fn rule_stats(s: TuiState) -> Vec<RuleStat> {
+    let out: Vec<RuleStat> = []
+    for r in rule_catalog() {
+        let count: u64 = 0
+        let top: u64 = 0
+        for e in s.entries {
+            for f in e.findings {
+                if f.id == r.0 {
+                    count = count + 1
+                    let rank = f.severity.rank().to_u64() + 1
+                    if rank > top { top = rank }
+                }
+            }
+        }
+        out.push(RuleStat { id: r.0.clone(), desc: r.1.clone(), count, top })
+    }
+    out
+}
+
+/// Host part of a (redacted) URL, without scheme, userinfo, path, query or fragment.
+pub fn host_of(url: str) -> str {
+    let scheme = url.find("://") ?? NO_ITEM
+    let start = if scheme == NO_ITEM { 0 } else { scheme + 3 }
+    let rest = url[start..url.len()].clone()
+    let b: [u8] = rest
+    let end = b.len()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+        i = i + 1
+    }
+    let host = rest[0..end].clone()
+    let at = host.find("@") ?? NO_ITEM
+    if at != NO_ITEM { host = host[at + 1..host.len()].clone() }
+    if host.len() == 0 { return "(no host)" }
+    host
+}
+
+priv fn host_weight(h: HostStat) -> u64 { h.high * 3 + h.med * 2 + h.low }
+
+/// Entries grouped by host, riskiest first (ties keep capture order).
+pub fn host_stats(s: TuiState) -> Vec<HostStat> {
+    let out: Vec<HostStat> = []
+    for e in s.entries {
+        let host = host_of(e.url)
+        let k: u64 = 0
+        let found = false
+        while k < out.len() {
+            if out[k].host == host {
+                found = true
+                break
+            }
+            k = k + 1
+        }
+        if !found {
+            out.push(HostStat { host: host.clone(), entries: 0, high: 0, med: 0, low: 0 })
+            k = out.len() - 1
+        }
+        out[k].entries = out[k].entries + 1
+        for f in e.findings {
+            match f.severity {
+                Severity.High => out[k].high = out[k].high + 1,
+                Severity.Med => out[k].med = out[k].med + 1,
+                Severity.Low => out[k].low = out[k].low + 1,
+            }
+        }
+    }
+    let j: u64 = 1
+    while j < out.len() {
+        let k = j
+        while k > 0 {
+            let a = (out[k - 1].high, out[k - 1].med, out[k - 1].low)
+            let b = (out[k].high, out[k].med, out[k].low)
+            let swap = b.0 > a.0 || (b.0 == a.0 && (b.1 > a.1 || (b.1 == a.1 && b.2 > a.2)))
+            if !swap { break }
+            let tmp = out[k - 1].clone()
+            out[k - 1] = out[k].clone()
+            out[k] = tmp
+            k = k - 1
+        }
+        j = j + 1
+    }
+    out
+}
+
+/// Secrets (SEC-*) first, then high-risk cookie and CORS findings. Evidence is already redacted.
+pub fn vault_items(s: TuiState) -> Vec<VaultItem> {
+    let out: Vec<VaultItem> = []
+    for group in 0..2u64 {
+        let pos: u64 = 0
+        for e in s.entries {
+            for f in e.findings {
+                let is_secret = std.text.starts_with(f.id, "SEC-")
+                let is_risky = (std.text.starts_with(f.id, "CKY-") || std.text.starts_with(f.id, "CORS-")) && f.severity is .High
+                if (group == 0 && is_secret) || (group == 1 && is_risky) {
+                    out.push(VaultItem { pos, group, finding: f.clone() })
+                }
+            }
+            pos = pos + 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- braille oscilloscope
+
+/// Braille dot bit for sub-pixel column dx (0..1) and row dy (0..3, top first).
+pub fn braille_bit(dx: u64, dy: u64) -> u8 {
+    if dx == 0 {
+        if dy == 0 { 1u8 } else if dy == 1 { 2u8 } else if dy == 2 { 4u8 } else { 64u8 }
+    } else {
+        if dy == 0 { 8u8 } else if dy == 1 { 16u8 } else if dy == 2 { 32u8 } else { 128u8 }
+    }
+}
+
+/// The single-width Braille cell (U+2800..U+28FF) for a dot pattern.
+pub fn braille_char(bits: u8) -> str { std.text.from_scalar(10240u32 + bits.to_u32()) }
+
+/// Risk height of one entry in 0..7: clean 0, low 2, med 4, high 6, several highs 7.
+pub fn entry_risk_level(e: TuiEntry) -> u64 {
+    let top: u64 = 0
+    let highs: u64 = 0
+    for f in e.findings {
+        let r = f.severity.rank().to_u64() + 1
+        if r > top { top = r }
+        if f.severity is .High { highs = highs + 1 }
+    }
+    if top == 3 { if highs >= 2 { 7 } else { 6 } }
+    else if top == 2 { 4 }
+    else if top == 1 { 2 }
+    else { 0 }
+}
+
+/// Level at sub-pixel column x of px: bucket maximum when squeezed, linear blend when stretched.
+priv fn sample_level(levels: Vec<u64>, x: u64, px: u64) -> u64 {
+    let n = levels.len()
+    if n == 0 || px == 0 { return 0 }
+    if n == 1 { return levels[0] }
+    if n > px {
+        let a = x * n / px
+        let b = std.num.max((x + 1) * n / px, a + 1)
+        let m: u64 = 0
+        for i in a..std.num.min(b, n) { m = std.num.max(m, levels[i]) }
+        return m
+    }
+    let span = if px > 1 { px - 1 } else { 1 }
+    let pos = x * (n - 1) * 1000 / span
+    let i = std.num.min(pos / 1000, n - 1)
+    let frac = pos % 1000
+    let j = std.num.min(i + 1, n - 1)
+    (levels[i] * (1000 - frac) + levels[j] * frac + 500) / 1000
+}
+
+/// Plots levels (0 = bottom) as a connected line on a Braille canvas of cols x rows cells
+/// (2x4 sub-pixels per cell). Returns row-major dot bits, one byte per cell.
+pub fn braille_wave(levels: Vec<u64>, cols: u64, rows: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..cols * rows { out.push(0u8) }
+    if cols == 0 || rows == 0 || levels.len() == 0 { return out }
+    let px = cols * 2
+    let hpx = rows * 4
+    let prev: u64 = 0
+    for x in 0..px {
+        let y = std.num.min(sample_level(levels, x, px), hpx - 1)
+        let lo = if x == 0 { y } else { std.num.min(prev, y) }
+        let hi = if x == 0 { y } else { std.num.max(prev, y) }
+        for yy in lo..hi + 1 {
+            let rt = hpx - 1 - yy
+            let idx = (rt / 4) * cols + x / 2
+            out[idx] = out[idx] | braille_bit(x % 2, rt % 4)
+        }
+        prev = y
+    }
+    out
+}
+
+priv fn level_color(l: u64) -> str {
+    if l >= 5 { NEON_PINK } else if l >= 3 { NEON_AMBER } else if l >= 1 { NEON_LOW } else { NEON_GREEN }
+}
+
+/// Live risk oscilloscope: two Braille rows (8 sub-pixels tall) with a neon sweep cursor.
+priv fn scope_lines(s: TuiState, w: u64) -> Vec<str> {
+    let label_w: u64 = 14
+    let gw = if w > label_w + 4 { w - label_w - 2 } else { 1 }
+    let levels: Vec<u64> = []
+    for e in s.entries { levels.push(entry_risk_level(e)) }
+    let bits = braille_wave(levels, gw, 2)
+    let px = gw * 2
+    let cycle = gw + 10
+    let head = s.tick % cycle
+    let rows: Vec<str> = []
+    for row in 0..2u64 {
+        let segs: Vec<Seg> = []
+        if row == 0 {
+            segs.push(seg_bold(" ◈ ", NEON_PURPLE))
+            segs.push(seg_bold("RISK", NEON_PINK))
+            segs.push(seg(" SCOPE ", NEON_MUTED))
+        } else {
+            segs.push(seg(fit("   ${levels.len()} req", 12), NEON_MUTED))
+            segs.push(seg("  ", NEON_MUTED))
+        }
+        for c in 0..gw {
+            let b = bits[row * gw + c]
+            let lvl = std.num.max(sample_level(levels, c * 2, px), sample_level(levels, c * 2 + 1, px))
+            let base = level_color(lvl)
+            let col = dim_rgb(base, 85, 100)
+            if s.anim_enabled {
+                let d = if head >= c { head - c } else { cycle }
+                col = dim_rgb(base, 62, 100)
+                if d == 0 {
+                    b = b | 71u8
+                    col = lerp_rgb(NEON_CYAN, NEON_WHITE, 35, 100)
+                } else if d == 1 { col = NEON_CYAN }
+                else if d == 2 { col = NEON_PURPLE }
+                else if d == 3 { col = NEON_PINK }
+                else if d <= 7 { col = lerp_rgb(dim_rgb(base, 62, 100), base, 8 - d, 4) }
+            }
+            segs.push(seg(if b == 0u8 { " " } else { braille_char(b) }, col))
+        }
+        rows.push(paint_segs(segs, w, NEON_BG))
+    }
+    rows
+}
+
+/// Rows the oscilloscope takes above the Traffic panes at a terminal height.
+pub fn scope_rows(height: u64) -> u64 {
+    if height >= 18 { 2 } else { 0 }
+}
+
+// ---------------------------------------------------------------- half-block meters
+
+priv fn bar_gradient(k: u64, width: u64) -> str {
+    let half = std.num.max(width / 2, 1)
+    if k < half { lerp_rgb(NEON_CYAN, NEON_PURPLE, k, half) }
+    else { lerp_rgb(NEON_PURPLE, NEON_PINK, k - half, std.num.max(width - half, 1)) }
+}
+
+/// Bar proportional to count/max with quarter-cell precision (█ then ▓ ▒ ░) on a dotted track.
+pub fn neon_bar(s: TuiState, count: u64, max: u64, width: u64, row: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    if width == 0 { return out }
+    let units = if max == 0 { 0 } else { std.num.min(count, max) * width * 4 / max }
+    if count > 0 && units == 0 { units = 1 }
+    let full = units / 4
+    let rem = units % 4
+    let glint = if s.anim_enabled { (s.tick + row * 3) % (width + 12) } else { NO_ITEM }
+    for k in 0..width {
+        let base = bar_gradient(k, width)
+        if k < full {
+            out.push(seg("█", if k == glint { lerp_rgb(base, NEON_WHITE, 55, 100) } else { base }))
+        } else if k == full && rem > 0 {
+            out.push(seg(if rem == 3 { "▓" } else if rem == 2 { "▒" } else { "░" }, base))
+        } else {
+            out.push(seg("·", NEON_DIVIDER))
+        }
+    }
+    out
+}
+
+/// Stacked host meter: high █, med ▓, low ▒, scaled to the riskiest host.
+pub fn host_meter(h: HostStat, max_weight: u64, width: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let weight = host_weight(h)
+    let filled = if max_weight == 0 { 0 } else { std.num.min(weight, max_weight) * width / max_weight }
+    if weight > 0 && filled == 0 && width > 0 { filled = 1 }
+    let hc = if weight > 0 { filled * h.high * 3 / weight } else { 0 }
+    let mc = if weight > 0 { filled * h.med * 2 / weight } else { 0 }
+    let lc = if weight > 0 { filled * h.low / weight } else { 0 }
+    let spare = filled - hc - mc - lc
+    if h.high > 0 { hc = hc + spare } else if h.med > 0 { mc = mc + spare } else { lc = lc + spare }
+    for k in 0..width {
+        if k < hc { out.push(seg("█", NEON_PINK)) }
+        else if k < hc + mc { out.push(seg("▓", NEON_AMBER)) }
+        else if k < hc + mc + lc { out.push(seg("▒", NEON_LOW)) }
+        else { out.push(seg("·", NEON_DIVIDER)) }
+    }
+    out
+}
+
+/// ▄▀ neon wave used as a section divider; colors drift while animations run.
+priv fn wave_segs(s: TuiState, width: u64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let drift = if s.anim_enabled { s.tick } else { 0 }
+    for k in 0..width {
+        out.push(seg(if k % 2 == 0 { "▄" } else { "▀" }, dim_rgb(neon_gradient(k * 2 + drift, 60), 45, 100)))
+    }
+    out
+}
+
+priv fn top_label(rank: u64) -> str {
+    if rank >= 3 { "HIGH" } else if rank == 2 { "MED" } else if rank == 1 { "LOW" } else { "OK" }
+}
+
+priv fn heat_bar_width(inner: u64) -> u64 {
+    let raw = if inner > 28 { (inner - 28) / 2 } else { 4 }
+    std.num.min(std.num.max(raw, 4), 40)
+}
+
+// ---------------------------------------------------------------- heatmap view
+
+priv fn heat_lines(s: TuiState, inner: u64) -> Vec<VLine> {
+    let out: Vec<VLine> = []
+    let rules = rule_stats(s)
+    let hosts = host_stats(s)
+    let sel = s.heat_sel
+    let bar_w = heat_bar_width(inner)
+    let hits: u64 = 0
+    let fams: u64 = 0
+    let max_hits: u64 = 1
+    for r in rules {
+        hits = hits + r.count
+        if r.count > 0 { fams = fams + 1 }
+        if r.count > max_hits { max_hits = r.count }
+    }
+    out.push(vline([seg("▪ ", NEON_PURPLE), seg_bold("Rule matrix", NEON_CYAN), seg("   ${fams}/${rules.len()} families hit · $hits findings", NEON_MUTED)], NO_ITEM))
+    out.push(vline([seg("  ${fit("RULE", 9)} HITS  ${fit("MAX", 6)}  ${fit("DISTRIBUTION", bar_w)}  WHAT", NEON_DIM_PURPLE)], NO_ITEM))
+    let i: u64 = 0
+    for r in rules {
+        let is_sel = i == sel
+        let segs: Vec<Seg> = [
+            seg(if is_sel { "▌" } else { " " }, NEON_CYAN),
+            seg(" ", NEON_TEXT),
+            seg_bold(fit(r.id, 9), if r.count > 0 { NEON_PURPLE } else { NEON_MUTED }),
+            seg(pad_num(r.count, 5), if r.count > 0 { NEON_TEXT } else { NEON_MUTED }),
+            seg("  ", NEON_TEXT),
+        ]
+        let lab = top_label(r.top)
+        if r.top > 0 { segs.push(pill_seg(s, lab, fit(" $lab ", 6))) } else { segs.push(seg(fit("  ·", 6), NEON_MUTED)) }
+        segs.push(seg("  ", NEON_TEXT))
+        for b in neon_bar(s, r.count, max_hits, bar_w, i) { segs.push(b.clone()) }
+        segs.push(seg("  ", NEON_TEXT))
+        let used = 28 + bar_w
+        segs.push(seg(fit(r.desc, if inner > used { inner - used } else { 0 }), if is_sel { NEON_TEXT } else { NEON_MUTED }))
+        out.push(vline(segs, i))
+        i = i + 1
+    }
+    out.push(vline(wave_segs(s, inner), NO_ITEM))
+    out.push(vline([seg("▪ ", NEON_PURPLE), seg_bold("Host / origin risk", NEON_CYAN), seg("   ${hosts.len()} hosts · ${s.entries.len()} entries", NEON_MUTED)], NO_ITEM))
+    let fixed: u64 = 1 + 1 + 2 + 4 + 4 + 2 + 11 + 2 + bar_w + 2 + 6
+    let hw = if inner > fixed + 4 { inner - fixed } else { 4 }
+    out.push(vline([seg("  ${fit("HOST", hw)}   REQ      ${fit("H   M   L", 11)}  ${fit("RISK METER", bar_w)}   TOP", NEON_DIM_PURPLE)], NO_ITEM))
+    if hosts.len() == 0 {
+        out.push(vline([seg("  no hosts in this capture", NEON_MUTED)], NO_ITEM))
+    }
+    let max_weight: u64 = 1
+    for h in hosts { max_weight = std.num.max(max_weight, host_weight(h)) }
+    let k: u64 = 0
+    for h in hosts {
+        let item = rules.len() + k
+        let is_sel = item == sel
+        let segs: Vec<Seg> = [
+            seg(if is_sel { "▌" } else { " " }, NEON_CYAN),
+            seg(" ", NEON_TEXT),
+            seg_bold(fit(h.host, hw), if is_sel { NEON_TEXT } else { NEON_CYAN }),
+            seg("  ", NEON_TEXT),
+            seg(pad_num(h.entries, 4), NEON_TEXT),
+            seg(" req", NEON_MUTED),
+            seg("  ", NEON_TEXT),
+            seg_bold("H", NEON_PINK),
+            seg(pad_num(h.high, 2), if h.high > 0 { NEON_PINK } else { NEON_MUTED }),
+            seg(" M", NEON_AMBER),
+            seg(pad_num(h.med, 2), if h.med > 0 { NEON_AMBER } else { NEON_MUTED }),
+            seg(" L", NEON_LOW),
+            seg(pad_num(h.low, 2), if h.low > 0 { NEON_LOW } else { NEON_MUTED }),
+            seg("  ", NEON_TEXT),
+        ]
+        for m in host_meter(h, max_weight, bar_w) { segs.push(m.clone()) }
+        segs.push(seg("  ", NEON_TEXT))
+        let lab = if h.high > 0 { "HIGH" } else if h.med > 0 { "MED" } else if h.low > 0 { "LOW" } else { "OK" }
+        segs.push(pill_seg(s, lab, fit(" $lab ", 6)))
+        out.push(vline(segs, item))
+        k = k + 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- secrets vault view
+
+priv fn strip_scheme(url: str) -> str {
+    let p = url.find("://") ?? NO_ITEM
+    if p != NO_ITEM { return url[p + 3..url.len()].clone() }
+    url.clone()
+}
+
+priv fn vault_lines(s: TuiState, inner: u64) -> Vec<VLine> {
+    let out: Vec<VLine> = []
+    let items = vault_items(s)
+    let touched: Vec<u64> = []
+    for it in items {
+        if index_of(touched, it.pos) is .None { touched.push(it.pos) }
+    }
+    out.push(vline([seg("▣ ", NEON_GREEN), seg_bold("vault sealed", NEON_GREEN), seg("   every value is redacted before display · ${items.len()} items in ${touched.len()} entries", NEON_MUTED)], NO_ITEM))
+    if items.len() == 0 {
+        out.push(vline([], NO_ITEM))
+        out.push(vline(center_segs("No secrets or high-risk cookie/CORS findings in this capture", NEON_GREEN, inner), NO_ITEM))
+        return out
+    }
+    let fixed: u64 = 1 + 1 + 4 + 2 + 6 + 1 + 9 + 8 + 2 + 2
+    let rest = if inner > fixed + 8 { inner - fixed } else { 8 }
+    let uw = rest * 45 / 100
+    let ew = rest - uw
+    let group = NO_ITEM
+    let i: u64 = 0
+    for it in items {
+        if it.group != group {
+            group = it.group
+            let n: u64 = 0
+            for o in items { if o.group == group { n = n + 1 } }
+            if group == 0 {
+                out.push(vline([seg("▪ ", NEON_PURPLE), seg_bold("Secrets", NEON_PINK), seg("  SEC-*  ($n)", NEON_MUTED)], NO_ITEM))
+            } else {
+                out.push(vline([seg("▪ ", NEON_PURPLE), seg_bold("Cookie & CORS high risk", NEON_AMBER), seg("  CKY-* · CORS-*  ($n)", NEON_MUTED)], NO_ITEM))
+            }
+        }
+        let e = s.entries[it.pos]
+        let f = it.finding
+        let is_sel = i == s.vault_sel
+        let lab = f.severity.upper()
+        let evidence = redact_secrets_in(sanitize_text(f.evidence))
+        let first: Vec<Seg> = [
+            seg(if is_sel { "▌" } else { " " }, NEON_CYAN),
+            seg(" ", NEON_TEXT),
+            seg("${spaces(4 - std.num.min(width_of("#${e.index}"), 4))}#${e.index}", if is_sel { NEON_CYAN } else { NEON_MUTED }),
+            seg("  ", NEON_TEXT),
+            pill_seg(s, lab, fit(" $lab ", 6)),
+            seg(" ", NEON_TEXT),
+            seg_bold(fit(f.id, 9), NEON_PURPLE),
+            seg_bold(fit(e.method, 7), method_color(e.method)),
+            seg(" ", NEON_TEXT),
+            seg(fit(strip_scheme(e.url), uw), if is_sel { NEON_TEXT } else { "190;184;205" }),
+            seg("  ", NEON_TEXT),
+            seg("▣ ", NEON_GREEN),
+            seg(fit(if evidence.len() > 0 { evidence } else { "(no evidence captured)" }, ew), NEON_AMBER),
+        ]
+        out.push(vline(first, i))
+        let pad: u64 = 1 + 1 + 4 + 2
+        let msg_w = if inner > pad + 3 { inner - pad - 3 } else { 0 }
+        out.push(vline([seg(if is_sel { "▌" } else { " " }, NEON_CYAN), seg(spaces(pad - 1), NEON_TEXT), seg("╰─ ", NEON_DIVIDER), seg(fit(f.message, msg_w), NEON_MUTED)], i))
+        i = i + 1
+    }
+    out
+}
+
+priv fn view_lines(s: TuiState, inner: u64) -> Vec<VLine> {
+    if s.tab == 1 { heat_lines(s, inner) } else { vault_lines(s, inner) }
+}
+
+/// Full-width Heatmap or Secrets panel: top border, content rows, bottom border.
+priv fn view_panel_rows(s: TuiState, w: u64, h: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let prows = panel_rows(h)
+    let lines = view_lines(s, w - 2)
+    let sel = view_sel(s)
+    let n = view_count(s)
+    let off = fit_view_offset(lines, sel, view_stored_offset(s), prows)
+    let title = if s.tab == 1 { "● Rule Matrix & Host Risk Heatmap" } else { "● Secrets & Redaction Vault" }
+    rows.push(pane_top(s, title, w, true, flash_accent(s, NEON_CYAN)))
+    for r in 0..prows {
+        let li = off + r
+        if li < lines.len() {
+            let l = lines[li]
+            let row_bg = if l.item != NO_ITEM && l.item == sel { NEON_ROW } else { NEON_BG }
+            rows.push(pane_row(l.segs, w, NEON_CYAN, row_bg))
+        } else {
+            rows.push(pane_row([], w, NEON_CYAN, NEON_BG))
+        }
+    }
+    let note = if n > 0 { " ${sel + 1}/$n · Enter jump · Esc traffic " } else { " Esc traffic " }
+    rows.push(pane_bottom(w, NEON_CYAN, note))
+    rows
+}
+
+// ---------------------------------------------------------------- tab strip
+
+priv fn tab_compact(width: u64) -> bool { width < 64 }
+
+priv fn tab_label(s: TuiState, i: u64, compact: bool) -> str {
+    let glyph = if s.tab == i { "◆" } else { "◇" }
+    if compact {
+        let short = if i == 0 { "T" } else if i == 1 { "H" } else { "S" }
+        return " $glyph $short "
+    }
+    if i == 0 { return " $glyph Traffic ${s.entries.len()} " }
+    if i == 1 { return " $glyph Heatmap " }
+    let n = vault_items(s).len()
+    " $glyph Secrets $n "
+}
+
+/// Column spans [start, end) of each tab label (including its ┤ ├ brackets) on the top row.
+pub fn tab_spans(s: TuiState, width: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let compact = tab_compact(width)
+    let x: u64 = 2
+    for i in 0..TAB_COUNT {
+        let lw = width_of(tab_label(s, i, compact)) + 2
+        out.push((x, x + lw))
+        x = x + lw + 1
+    }
+    out
+}
+
+/// Header top border with the view tabs: ╭─┤ ◆ Traffic ├─┤ ◇ Heatmap ├─┤ ◇ Secrets ├──╮
+priv fn tab_strip_row(s: TuiState, width: u64) -> str {
+    let border = NEON_DIM_PURPLE
+    let compact = tab_compact(width)
+    let segs: Vec<Seg> = [seg("╭", border), seg("─", border)]
+    let used: u64 = 2
+    for i in 0..TAB_COUNT {
+        let label = tab_label(s, i, compact)
+        let active = s.tab == i
+        let bc = if active { NEON_CYAN } else { border }
+        segs.push(seg("┤", bc))
+        if active {
+            segs.push(seg_pill(label, flash_accent(s, NEON_CYAN), NEON_ROW))
+        } else if i == 2 && vault_items(s).len() > 0 {
+            segs.push(seg(label, NEON_PINK))
+        } else {
+            segs.push(seg(label, NEON_MUTED))
+        }
+        segs.push(seg("├", bc))
+        segs.push(seg("─", border))
+        used = used + width_of(label) + 3
+    }
+    let hint = " [ ] F1-F3 v · click · wheel "
+    let rest = if width > used + 1 { width - used - 1 } else { 0 }
+    let show_hint = rest >= width_of(hint) + 4
+    let fill = if show_hint { rest - width_of(hint) - 1 } else { rest }
+    for k in 0..fill {
+        let col = if s.anim_enabled { dim_rgb(neon_gradient(k * 2 + s.tick, 48), 60, 100) } else { border }
+        segs.push(seg("─", col))
+    }
+    if show_hint {
+        segs.push(seg(hint, NEON_MUTED))
+        segs.push(seg("─", border))
+    }
+    segs.push(seg("╮", border))
+    paint_segs(segs, width, NEON_BG)
+}
+
+// ---------------------------------------------------------------- footer
+
+priv fn footer_keys(s: TuiState, keys: Vec<(str, str)>) -> Vec<Seg> {
+    let segs: Vec<Seg> = [seg(" ", NEON_MUTED)]
+    for k in keys {
+        segs.push(seg_bold(k.0, NEON_CYAN))
+        segs.push(seg(" ${k.1}", NEON_MUTED))
+        segs.push(seg(" · ", NEON_DIVIDER))
+    }
+    if s.query.len() > 0 && s.tab == 0 {
+        segs.push(seg_bold("Esc", NEON_CYAN))
+        segs.push(seg(" clear", NEON_MUTED))
+        segs.push(seg(" · ", NEON_DIVIDER))
+    }
+    segs.push(seg("anim: ", NEON_MUTED))
+    if s.anim_enabled { segs.push(seg("on", NEON_GREEN)) } else { segs.push(seg("off", NEON_MUTED)) }
+    segs
+}
+
+priv fn footer_line(s: TuiState, width: u64) -> str {
+    if s.searching {
+        let segs: Vec<Seg> = [seg_bold(" search: ", NEON_CYAN), seg(s.query, NEON_TEXT), seg("█", NEON_PINK), seg("   Enter keep · Esc clear · ↑/↓ move", NEON_MUTED)]
+        return paint_segs(segs, width, NEON_BG)
+    }
+    // Widest hint set first; optional hints drop out so the anim state stays visible.
+    let variants: Vec<Vec<(str, str)>> = if s.tab == 0 {
+        [
+            [("j/k", "move"), ("Tab", "pane"), ("[ ]", "view"), ("1/2/3/0", "severity"), ("/", "search"), ("s", "sort"), ("?", "help"), ("q", "quit")],
+            [("j/k", "move"), ("Tab", "pane"), ("1/2/3/0", "severity"), ("/", "search"), ("s", "sort"), ("?", "help"), ("q", "quit")],
+        ]
+    } else {
+        [
+            [("j/k", "move"), ("Enter", "jump"), ("[ ]", "view"), ("click", "select"), ("Esc", "traffic"), ("?", "help"), ("q", "quit")],
+            [("j/k", "move"), ("Enter", "jump"), ("[ ]", "view"), ("Esc", "traffic"), ("?", "help"), ("q", "quit")],
+        ]
+    }
+    let chosen = footer_keys(s, variants[variants.len() - 1])
+    for v in variants {
+        let segs = footer_keys(s, v)
+        if segs_width(segs) <= width {
+            chosen = segs
+            break
+        }
+    }
+    paint_segs(chosen, width, NEON_BG)
+}
+
+/// Rows available for list/detail content at a given terminal height.
+pub fn body_rows(height: u64) -> u64 {
+    let base = if height > 6 { height - 6 } else { 1 }
+    let sr = scope_rows(height)
+    if base > sr { base - sr } else { base }
+}
+
+/// Usable text width inside the inspector for a terminal width.
+pub fn inspector_width(width: u64) -> u64 {
+    let w = if width < 20 { 20 } else { width }
+    let (_, rw) = pane_widths(w)
+    if rw < 4 { return 1 }
+    let inner = rw - 2
+    if inner > 2 { inner - 2 } else { 1 }
+}
+
+priv fn join_panes(a: str, b: str) -> str {
+    if b.len() == 0 { return a.clone() }
+    "$a$b"
+}
+
+/// Renders the whole screen as one ANSI frame. Pure and deterministic.
+pub fn render_frame(s: TuiState, width: u64, height: u64) -> str {
+    let w = clamp_w(width)
+    let h = clamp_h(height)
+    let rows: Vec<str> = []
+    for l in header_lines(s, w) { rows.push(l.clone()) }
+    if s.tab == 0 {
+        for l in traffic_rows(s, w, h) { rows.push(l.clone()) }
+    } else {
+        for l in view_panel_rows(s, w, h) { rows.push(l.clone()) }
+    }
+    rows.push(footer_line(s, w))
+
+    if s.help { rows = overlay_help(rows, w, h) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1b[H")
+    let i: u64 = 0
+    for line in rows {
+        if i > 0 { out.push_str("\r\n") }
+        out.push_str(line)
+        out.push_str("\x1b[K")
+        i = i + 1
+    }
+    out.push_str("\x1b[J")
+    out.to_str() ?? ""
+}
+
+/// First visible list row, keeping the selection on screen.
+priv fn traffic_offset(s: TuiState, body: u64) -> u64 {
+    let o = s.offset
+    if s.selected < o { o = s.selected }
+    if s.selected >= o + body { o = s.selected + 1 - body }
+    o
+}
+
+/// Traffic view: risk oscilloscope, then the Entries and Inspector panes.
+priv fn traffic_rows(s: TuiState, w: u64, h: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if scope_rows(h) > 0 {
+        for l in scope_lines(s, w) { rows.push(l.clone()) }
+    }
+    let vis = visible_indices(s)
+    let body = body_rows(h)
+    let (lw, rw) = pane_widths(w)
+    let left_active = !s.focus_detail
+    let lc = border_color(left_active)
+    let rc = border_color(!left_active)
+    let stacked = rw == 0
+
+    let mut_offset = traffic_offset(s, body)
+    let left_title = "${if left_active { "●" } else { "○" }} Entries ${vis.len()}/${s.entries.len()}"
+    let right_title = "${if left_active { "○" } else { "●" }} Inspector"
+    let left_accent = flash_accent(s, NEON_CYAN)
+    rows.push(join_panes(pane_top(s, left_title, lw, left_active, NEON_CYAN), if stacked { "" } else { pane_top(s, right_title, rw, !left_active, left_accent) }))
+
+    let detail: Vec<Vec<Seg>> = []
+    let dw = inspector_width(w)
+    if vis.len() > 0 && s.selected < vis.len() {
+        detail = detail_lines(s, s.entries[vis[s.selected]], dw)
+    }
+    let max_scroll = if detail.len() > body { detail.len() - body } else { 0 }
+    let dscroll = if s.detail_scroll > max_scroll { max_scroll } else { s.detail_scroll }
+    let linner = if lw >= 2 { lw - 2 } else { 0 }
+
+    for r in 0..body {
+        let lsegs: Vec<Seg> = []
+        let lbg = NEON_BG
+        let vi = mut_offset + r
+        if vis.len() == 0 {
+            if r == body / 2 {
+                let msg = if linner >= 52 { "No entries match filter · press 0 or Esc to reset" } else { "No entries match · 0 or Esc resets" }
+                lsegs = center_segs(msg, NEON_MUTED, linner)
+            }
+        } else if vi < vis.len() {
+            let selected = vi == s.selected
+            lsegs = list_row(s, s.entries[vis[vi]], selected, linner)
+            if selected { lbg = NEON_ROW }
+        }
+        let left = pane_row(lsegs, lw, lc, lbg)
+        let right = ""
+        if !stacked {
+            let rsegs: Vec<Seg> = []
+            let di = dscroll + r
+            if vis.len() == 0 {
+                if r == body / 2 { rsegs = center_segs("No entry selected", NEON_MUTED, if rw >= 2 { rw - 2 } else { 0 }) }
+            } else if di < detail.len() {
+                rsegs.push(seg(" ", NEON_TEXT))
+                for sg in detail[di] { rsegs.push(sg.clone()) }
+            }
+            right = pane_row(rsegs, rw, rc, NEON_BG)
+        }
+        rows.push(join_panes(left, right))
+    }
+    let lnote = if vis.len() > 0 { " ${s.selected + 1}/${vis.len()} " } else { "" }
+    let rnote = if detail.len() > 0 { " ${dscroll + 1}-${std.num.min(dscroll + body, detail.len())}/${detail.len()} " } else { "" }
+    rows.push(join_panes(pane_bottom(lw, lc, lnote), if stacked { "" } else { pane_bottom(rw, rc, rnote) }))
+    rows
+}
+
+// ---------------------------------------------------------------- help overlay
+
+priv struct Cell {
+    ch: str,
+    w: u64,
+    fg: str,
+    bg: str,
+    bold: bool,
+}
+
+/// Splits a styled line into display cells (one per column; wide chars get a blank follower).
+priv fn cells_of(line: str) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let b: [u8] = line
+    let i: u64 = 0
+    let cfg = NEON_TEXT
+    let cbg = NEON_BG
+    let bold = false
+    while i < b.len() {
+        if b[i] == 27u8 && i + 1 < b.len() && b[i + 1] == 91u8 {
+            let j = i + 2
+            while j < b.len() && !(b[j] >= 64u8 && b[j] <= 126u8) { j = j + 1 }
+            let params = line[i + 2..std.num.min(j, b.len())]
+            if params.len() == 0 { bold = false }
+            else if params == "0" { bold = false }
+            else if params == "1" { bold = true }
+            else if params == "22" { bold = false }
+            else if std.text.starts_with(params, "38;2;") { cfg = params[5..params.len()].clone() }
+            else if std.text.starts_with(params, "48;2;") { cbg = params[5..params.len()].clone() }
+            i = j + 1
+            continue
+        }
+        let len = utf8_len(b[i])
+        if i + len > b.len() { len = 1 }
+        let ch = line[i..i + len].clone()
+        let cw = width_of(ch)
+        out.push(Cell { ch, w: cw, fg: cfg.clone(), bg: cbg.clone(), bold })
+        if cw == 2 { out.push(Cell { ch: "", w: 0, fg: cfg.clone(), bg: cbg.clone(), bold }) }
+        i = i + len
+    }
+    out
+}
+
+priv fn cells_to_line(cells: Vec<Cell>) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in cells {
+        if c.w == 0 && c.ch.len() == 0 { continue }
+        out.push_str(bg(c.bg))
+        if c.bold { out.push_str("\x1b[1m") }
+        out.push_str(fg(c.fg))
+        out.push_str(c.ch)
+        if c.bold { out.push_str("\x1b[22m") }
+    }
+    out.push_str(RESET)
+    out.to_str() ?? ""
+}
+
+
+priv fn help_rows() -> Vec<Vec<Seg>> {
+    let rows: Vec<Vec<Seg>> = []
+    let items: Vec<(str, str)> = [
+        ("j / k   ↑ / ↓", "move selection or scroll inspector"),
+        ("PgUp / PgDn", "page up or down"),
+        ("Ctrl-u / Ctrl-d", "half page up or down"),
+        ("g / G", "jump to top or bottom"),
+        ("Tab   ← / →", "switch focused pane"),
+        ("1 / 2 / 3", "show high, med+ or all"),
+        ("0", "reset filter and search"),
+        ("/", "live search (Enter keep, Esc clear)"),
+        ("s", "sort: capture order or risk"),
+        ("[ / ]  F1-F3  v", "switch view (Traffic/Heatmap/Secrets)"),
+        ("Enter", "jump from Heatmap/Secrets to Traffic"),
+        ("mouse click", "tab, row or pane (again = jump)"),
+        ("mouse wheel", "scroll the pane under the pointer"),
+        ("a", "toggle animations"),
+        ("?", "toggle this help"),
+        ("q   Ctrl-c", "quit"),
+    ]
+    for it in items {
+        rows.push([seg("  ", NEON_TEXT), seg_bold(fit(it.0, 17), NEON_CYAN), seg(it.1, NEON_TEXT)])
+    }
+    rows.push([])
+    rows.push([seg("  ", NEON_TEXT), seg("Esc, ? or Enter closes", NEON_MUTED)])
+    rows
+}
+
+/// Draws the centered help modal over rendered rows.
+priv fn overlay_help(move rows: Vec<str>, w: u64, h: u64) -> Vec<str> {
+    let content = help_rows()
+    let box_w = std.num.min(58, if w > 4 { w - 4 } else { w })
+    let box_h = content.len() + 2
+    if box_w < 10 || box_h + 2 > h { return rows }
+    let x0 = (w - box_w) / 2
+    let y0 = (h - box_h) / 2
+    let modal_bg = "22;16;34"
+    let out: Vec<str> = []
+    let y: u64 = 0
+    for line in rows {
+        if y < y0 || y >= y0 + box_h {
+            out.push(line.clone())
+            y = y + 1
+            continue
+        }
+        let cells = cells_of(line)
+        let inner = box_w - 2
+        let rel = y - y0
+        let msegs: Vec<Seg> = []
+        if rel == 0 {
+            let label = " ◈ help "
+            let rest = inner - width_of(label)
+            msegs.push(seg("╭", NEON_CYAN))
+            msegs.push(seg("─", NEON_CYAN))
+            msegs.push(seg_bold(label, NEON_CYAN))
+            msegs.push(seg(repeat_str("─", rest - 1), NEON_PURPLE))
+            msegs.push(seg("╮", NEON_CYAN))
+        } else if rel == box_h - 1 {
+            msegs.push(seg("╰", NEON_CYAN))
+            msegs.push(seg(repeat_str("─", inner), NEON_PURPLE))
+            msegs.push(seg("╯", NEON_CYAN))
+        } else {
+            msegs.push(seg("│", NEON_CYAN))
+            let body = content[rel - 1]
+            let bw = segs_width(body)
+            for sg in body { msegs.push(Seg { text: sg.text.clone(), color: sg.color.clone(), bold: sg.bold, bg: modal_bg.clone() }) }
+            if bw < inner { msegs.push(Seg { text: spaces(inner - bw), color: NEON_TEXT, bold: false, bg: modal_bg.clone() }) }
+            msegs.push(seg("│", NEON_CYAN))
+        }
+        // Expand modal segments into cells and stamp them.
+        let mcells: Vec<Cell> = []
+        for sg in msegs {
+            let cbg = if sg.bg.len() > 0 { sg.bg.clone() } else { modal_bg }
+            for c in std.text.chars(sg.text) {
+                mcells.push(Cell { ch: std.text.from_scalar(c), w: std.text.char_width(c), fg: sg.color.clone(), bg: cbg.clone(), bold: sg.bold })
+            }
+        }
+        let k: u64 = 0
+        for mc in mcells {
+            if x0 + k < cells.len() { cells[x0 + k] = mc.clone() }
+            k = k + 1
+        }
+        // One-column gutter so underlying text never touches the modal border.
+        let gutter = Cell { ch: " ", w: 1, fg: NEON_BG, bg: NEON_BG, bold: false }
+        if x0 > 0 { cells[x0 - 1] = gutter.clone() }
+        if x0 + box_w < cells.len() { cells[x0 + box_w] = gutter.clone() }
+        out.push(cells_to_line(cells))
+        y = y + 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- terminal runtime
+
+pub const MOUSE_ON: str = "\x1b[?1000h\x1b[?1006h"
+pub const MOUSE_OFF: str = "\x1b[?1006l\x1b[?1000l"
+pub const ALT_ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H"
+pub const ALT_LEAVE: str = "\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
+pub const SYNC_BEGIN: str = "\x1b[?2026h"
+pub const SYNC_END: str = "\x1b[?2026l"
+
+/// Wraps a frame in synchronized-output markers so terminals paint it atomically.
+pub fn synced(frame: str) -> str { "$SYNC_BEGIN$frame$SYNC_END" }
+
+priv fn write_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn restore_mode(fd: std.os.Fd, saved: Option<std.sys.TtyMode>) needs { std.sys.Tty, std.sys.Stdio } {
+    if saved is .Some(mode) {
+        try { std.sys.Tty.restore(fd, mode)? } catch { std.sys.IoError { .. } => write_out("") }
+    }
+}
+
+priv fn leave_screen() needs { std.sys.Stdio } {
+    write_out(ALT_LEAVE)
+}
+
+priv fn terminal_size(fd: std.os.Fd) -> (u64, u64) needs { std.sys.Tty } {
+    let ws = try { std.sys.Tty.winsize(fd)? } catch { std.sys.IoError { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 } }
+    let cols = ws.cols.to_u64()
+    let rows = ws.rows.to_u64()
+    if cols == 0 { cols = 100 }
+    if rows == 0 { rows = 30 }
+    (cols, rows)
+}
+
+priv fn read_input(fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+        std.sys.IoError { kind } => {
+            if kind is .WouldBlock { return Option.Some(std.bytes.Bytes.new()) }
+            return Option.None
+        },
+    }
+    if got == 0 { return Option.None }
+    Option.Some(buf)
+}
+
+priv fn draw(state: TuiState, size: (u64, u64)) needs { std.sys.Stdio } {
+    write_out(synced(render_frame(state, size.0, size.1)))
+}
+
+fn tui_loop(fd: std.os.Fd, mut state: TuiState) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    let last_size = (0u64, 0u64)
+    let pending = std.bytes.Bytes.new()
+    let drawn = false
+    while !state.quit {
+        let size = terminal_size(fd)
+        state.list_rows = body_rows(if size.1 < 8 { 8 } else { size.1 })
+        state.view_width = size.0
+        state.view_height = size.1
+        if !drawn || size != last_size {
+            draw(state, size)
+            last_size = size
+            drawn = true
+        }
+        let chunk = read_input(fd)
+        if chunk is .None {
+            if pending.len() > 0 {
+                for k in decode_keys(pending.view_of()) { handle_key(mut state, k) }
+                pending.clear()
+                draw(state, size)
+            }
+            std.sys.Clock.sleep(std.time.millis(if state.anim_enabled { 60 } else { 40 }))
+            if state.anim_enabled {
+                advance_tick(mut state)
+                draw(state, size)
+            }
+            continue
+        }
+        let bytes = chunk ?? std.bytes.Bytes.new()
+        if bytes.len() == 0 {
+            std.sys.Clock.sleep(std.time.millis(if state.anim_enabled { 60 } else { 40 }))
+            if state.anim_enabled {
+                advance_tick(mut state)
+                draw(state, size)
+            }
+            continue
+        }
+        pending.push_bytes(bytes.view_of())
+        if escape_incomplete(pending.view_of()) {
+            // Wait briefly for the rest of an escape sequence.
+            std.sys.Clock.sleep(std.time.millis(25))
+            let more = read_input(fd)
+            if more is .Some(m) {
+                if m.len() > 0 {
+                    pending.push_bytes(m.view_of())
+                    if escape_incomplete(pending.view_of()) { continue }
+                }
+            }
+        }
+        for k in decode_keys(pending.view_of()) { handle_key(mut state, k) }
+        pending.clear()
+        let now = terminal_size(fd)
+        state.list_rows = body_rows(if now.1 < 8 { 8 } else { now.1 })
+        state.view_width = now.0
+        state.view_height = now.1
+        draw(state, now)
+        last_size = now
+    }
+    0
+}
+
+pub fn run_tui(file: str, min: Severity, max_bytes: u64, format: Format) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("v3in tui requires an interactive terminal")
+        return 1
+    }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(file, max_bytes)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("v3in: cannot read $path ($kind); files must be regular, not symlinks, and at most ${max_bytes} bytes")
+            return 1
+        },
+    }
+    let entries = try { parse_capture(data.view_of(), format)? } catch {
+        ScanError { message } => {
+            std.sys.Stdio.eprintln("v3in: $file: $message")
+            return 1
+        },
+    }
+    let chosen = format
+    if chosen is .Auto { chosen = detect_format(data.view_of()) ?? Format.Ndjson }
+    let findings = evaluate_all(entries)
+    let model = build_tui_entries(entries, findings)
+    let state = new_state(file, format_label(chosen), move model, min)
+
+    let fd = try { std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadNonBlock)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("v3in tui requires an interactive terminal")
+            return 1
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let saved = try { Option.Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.TtyMode> }
+    defer restore_mode(fd, saved)
+    defer leave_screen()
+    write_out(ALT_ENTER)
+    tui_loop(fd, mut state)
+}

@@ -1,0 +1,100 @@
+namespace v3in
+
+/// One HTTP header, stored as captured.
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// One captured exchange, normalized from HAR or NDJSON.
+pub struct Entry {
+    pub index: u64,
+    pub method: str,
+    pub url: str,
+    pub status: i64,
+    pub request_headers: Vec<Header>,
+    pub response_headers: Vec<Header>,
+    pub body: str,
+}
+
+@derive(Copy, Eq)
+pub enum Severity { Low, Med, High }
+
+pub fn Severity.rank(s: Severity) -> u8 {
+    match s {
+        Severity.Low => 0,
+        Severity.Med => 1,
+        Severity.High => 2,
+    }
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        Severity.Low => "low",
+        Severity.Med => "med",
+        Severity.High => "high",
+    }
+}
+
+pub fn Severity.upper(s: Severity) -> str {
+    match s {
+        Severity.Low => "LOW",
+        Severity.Med => "MED",
+        Severity.High => "HIGH",
+    }
+}
+
+pub fn parse_severity(text: str) -> Option<Severity> {
+    let t = std.text.ascii_lower_str(text)
+    if t == "low" { Option.Some(Severity.Low) }
+    else if t == "med" || t == "medium" { Option.Some(Severity.Med) }
+    else if t == "high" { Option.Some(Severity.High) }
+    else { Option.None }
+}
+
+@derive(Copy, Eq)
+pub enum Format { Auto, Har, Ndjson }
+
+pub fn parse_format(text: str) -> Option<Format> {
+    let t = std.text.ascii_lower_str(text)
+    if t == "auto" { Option.Some(Format.Auto) }
+    else if t == "har" { Option.Some(Format.Har) }
+    else if t == "ndjson" || t == "jsonl" { Option.Some(Format.Ndjson) }
+    else { Option.None }
+}
+
+pub fn format_label(f: Format) -> str {
+    match f {
+        Format.Auto => "auto",
+        Format.Har => "har",
+        Format.Ndjson => "ndjson",
+    }
+}
+
+/// A single rule hit. The url and evidence fields are always redacted before storage.
+pub struct Finding {
+    pub id: str,
+    pub severity: Severity,
+    pub entry: u64,
+    pub method: str,
+    pub url: str,
+    pub message: str,
+    pub evidence: str,
+}
+
+/// Case-insensitive lookup of the first header with this name.
+pub fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return Option.Some(h.value.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn has_header(headers: Vec<Header>, name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}

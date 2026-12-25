@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf blood.tar.gz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build --release
+
+      - name: Smoke test scans
+        run: |
+          set +e
+          ./v3in scan --json examples/showcase.har > showcase.json
+          showcase_status=$?
+          ./v3in scan --json examples/api-gateway.ndjson > gateway.json
+          gateway_status=$?
+          set -e
+          test "$showcase_status" -eq 2
+          test "$gateway_status" -eq 2
+          python3 -m json.tool showcase.json > /dev/null
+          python3 -m json.tool gateway.json > /dev/null
+          python3 -c "import pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if b'\x1b' not in data else 1)" showcase.json
+          python3 -c "import pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if b'\x1b' not in data else 1)" gateway.json

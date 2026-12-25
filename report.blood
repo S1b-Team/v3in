@@ -1,0 +1,178 @@
+namespace v3in
+
+@derive(Copy, std.Json)
+pub struct ReportCounts {
+    pub high: u64,
+    pub med: u64,
+    pub low: u64,
+    pub total: u64,
+}
+
+@derive(std.Json)
+pub struct ReportFinding {
+    pub id: str,
+    pub severity: str,
+    pub entry: u64,
+    pub method: str,
+    pub url: str,
+    pub message: str,
+    pub evidence: str,
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub file: str,
+    pub format: str,
+    pub entries_scanned: u64,
+    pub min_severity: str,
+    pub counts: ReportCounts,
+    pub findings: Vec<ReportFinding>,
+}
+
+pub fn count_severities(findings: Vec<Finding>) -> ReportCounts {
+    let high: u64 = 0
+    let med: u64 = 0
+    let low: u64 = 0
+    for f in findings {
+        match f.severity {
+            Severity.High => high = high + 1,
+            Severity.Med => med = med + 1,
+            Severity.Low => low = low + 1,
+        }
+    }
+    ReportCounts { high, med, low, total: findings.len() }
+}
+
+pub fn build_report(file: str, format: str, entries_scanned: u64, min: Severity, findings: Vec<Finding>) -> Report {
+    let items: Vec<ReportFinding> = []
+    for f in findings {
+        items.push(ReportFinding {
+            id: f.id.clone(),
+            severity: f.severity.label(),
+            entry: f.entry,
+            method: f.method.clone(),
+            url: f.url.clone(),
+            message: f.message.clone(),
+            evidence: f.evidence.clone(),
+        })
+    }
+    Report {
+        file: file.clone(),
+        format: format.clone(),
+        entries_scanned,
+        min_severity: min.label(),
+        counts: count_severities(findings),
+        findings: items,
+    }
+}
+
+pub fn render_json(r: Report) -> str {
+    let out = std.json.encode_pretty(r)
+    let s = out
+    s.push("\n")
+    s
+}
+
+pub fn render_text(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("v3in: ${r.file} (${r.format}), ${r.entries_scanned} entries scanned\n")
+    let c = r.counts
+    out.push_str("findings: ${c.total} (high ${c.high}, med ${c.med}, low ${c.low}), min severity ${r.min_severity}\n")
+    if r.findings.len() == 0 {
+        out.push_str("no findings at or above the minimum severity\n")
+    }
+    let current = ""
+    for f in r.findings {
+        let group = std.text.ascii_lower_str(f.severity)
+        if group != current {
+            current = group.clone()
+            out.push_str("\n${f.severity}:\n")
+        }
+        out.push_str("  [${f.id}] entry ${f.entry} ${f.method} ${f.url}\n")
+        out.push_str("      ${f.message}\n")
+        if f.evidence.len() > 0 {
+            out.push_str("      evidence: ${f.evidence}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn severity_bar(c: ReportCounts, width: u64, color: bool) -> str {
+    if c.total == 0 {
+        if color { return paint(NEON_GREEN, repeat_str("━", width)) }
+        return repeat_str("-", width)
+    }
+    let high = c.high * width / c.total
+    let med = c.med * width / c.total
+    let low = c.low * width / c.total
+    // Rounding can leave a gap; give it to the largest non-empty group.
+    let used = high + med + low
+    if used < width {
+        if c.high > 0 { high = high + (width - used) }
+        else if c.med > 0 { med = med + (width - used) }
+        else { low = low + (width - used) }
+    }
+    if !color {
+        return "${repeat_str("#", high)}${repeat_str("=", med)}${repeat_str(".", low)}"
+    }
+    "${paint(NEON_PINK, repeat_str("━", high))}${paint(NEON_AMBER, repeat_str("━", med))}${paint(NEON_LOW, repeat_str("━", low))}"
+}
+
+fn box_line(content_plain_width: u64, inner: u64, styled_content: str) -> str {
+    let pad = if inner > content_plain_width + 2 { inner - content_plain_width - 2 } else { 0 }
+    "${paint(NEON_PURPLE, "│")} $styled_content${spaces(pad)} ${paint(NEON_PURPLE, "│")}"
+}
+
+priv fn styled_pill(label: str, text: str) -> str {
+    let (f, b) = pill_colors(label)
+    "\x1b[1m${fg(f)}${bg(b)}$text$RESET"
+}
+
+priv fn styled_risk_bar(c: ReportCounts, width: u64) -> str {
+    if c.total == 0 { return paint(NEON_GREEN, repeat_str("░", width)) }
+    let high = c.high * width / c.total
+    let med = c.med * width / c.total
+    let low = c.low * width / c.total
+    let used = high + med + low
+    if used < width {
+        if c.high > 0 { high = high + (width - used) }
+        else if c.med > 0 { med = med + (width - used) }
+        else { low = low + (width - used) }
+    }
+    "${paint(NEON_PINK, repeat_str("▓", high))}${paint(NEON_AMBER, repeat_str("▒", med))}${paint(NEON_LOW, repeat_str("░", low))}"
+}
+
+/// S1B Neon report for interactive terminals.
+pub fn render_styled(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    let c = r.counts
+    let file = sanitize_text(r.file)
+    let clean = if c.total == 0 { "  CLEAN " } else { "" }
+    let title_plain = "◈ v3in  $file  (${r.format})  ${r.entries_scanned} entries scanned"
+    let pills_plain = " HIGH ${c.high}   MED ${c.med}   LOW ${c.low} $clean  ▓▓▓▓▓▓▓▓  ${c.total} findings, min severity ${r.min_severity}"
+    let inner = std.num.max(width_of(title_plain), width_of(pills_plain)) + 2
+    out.push_str("${paint(NEON_DIM_PURPLE, "╭${repeat_str("─", inner)}╮")}\n")
+    let title = "${bold(NEON_PURPLE, "◈")} ${bold(NEON_CYAN, "v3in")}  ${paint(NEON_TEXT, file)}  ${paint(NEON_MUTED, "(${r.format})")}  ${paint(NEON_MUTED, "${r.entries_scanned} entries scanned")}"
+    out.push_str("${box_line(width_of(title_plain), inner, title)}\n")
+    let clean_pill = if c.total == 0 { " ${styled_pill("OK", " CLEAN ")}" } else { "" }
+    let pills = "${styled_pill("HIGH", " HIGH ${c.high} ")} ${styled_pill("MED", " MED ${c.med} ")} ${styled_pill("LOW", " LOW ${c.low} ")}$clean_pill  ${styled_risk_bar(c, 8)}  ${paint(NEON_MUTED, "${c.total} findings, min severity ${r.min_severity}")}"
+    out.push_str("${box_line(width_of(pills_plain), inner, pills)}\n")
+    out.push_str("${paint(NEON_DIM_PURPLE, "╰${repeat_str("─", inner)}╯")}\n")
+    if r.findings.len() == 0 {
+        out.push_str("\n${styled_pill("OK", " CLEAN ")} ${paint(NEON_MUTED, "no findings at or above the minimum severity")}\n")
+    }
+    let current = ""
+    for f in r.findings {
+        let group = std.text.ascii_lower_str(f.severity)
+        if group != current {
+            current = group.clone()
+            out.push_str("\n${styled_pill(f.severity, " ${f.severity} ")}\n")
+        }
+        out.push_str("  ${paint(severity_color_label(f.severity), "[${f.id}]")} ${paint(NEON_MUTED, "entry ${f.entry}")} ${bold(method_color(f.method), sanitize_text(f.method))} ${paint(NEON_TEXT, sanitize_text(f.url))}\n")
+        out.push_str("      ${paint(NEON_TEXT, sanitize_text(f.message))}\n")
+        if f.evidence.len() > 0 {
+            out.push_str("      ${paint(NEON_MUTED, "evidence:")} ${paint(NEON_AMBER, sanitize_text(f.evidence))}\n")
+        }
+    }
+    out.to_str() ?? ""
+}

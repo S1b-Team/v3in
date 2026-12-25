@@ -1,0 +1,191 @@
+namespace v3in
+
+/// S1B Neon palette as 24-bit "R;G;B" triplets.
+pub const NEON_BG: str = "13;10;18"
+pub const NEON_BORDER: str = "42;31;61"
+pub const NEON_PURPLE: str = "208;77;255"
+pub const NEON_CYAN: str = "0;212;255"
+pub const NEON_PINK: str = "255;45;120"
+pub const NEON_AMBER: str = "255;184;77"
+pub const NEON_LOW: str = "124;199;232"
+pub const NEON_GREEN: str = "0;255;65"
+pub const NEON_MUTED: str = "139;130;158"
+pub const NEON_TEXT: str = "226;220;240"
+pub const NEON_SELECT: str = "28;20;46"
+
+pub const RESET: str = "\x1b[0m"
+
+pub fn fg(rgb: str) -> str { "\x1b[38;2;${rgb}m" }
+pub fn bg(rgb: str) -> str { "\x1b[48;2;${rgb}m" }
+
+pub fn paint(rgb: str, text: str) -> str { "${fg(rgb)}$text$RESET" }
+pub fn bold(rgb: str, text: str) -> str { "\x1b[1m${fg(rgb)}$text$RESET" }
+
+pub fn severity_color(s: Severity) -> str {
+    match s {
+        Severity.High => NEON_PINK,
+        Severity.Med => NEON_AMBER,
+        Severity.Low => NEON_LOW,
+    }
+}
+
+pub fn severity_color_label(label: str) -> str {
+    let l = std.text.ascii_lower_str(label)
+    if l == "high" { NEON_PINK } else if l == "med" { NEON_AMBER } else { NEON_LOW }
+}
+
+/// Removes terminal control characters from captured data so a capture cannot
+/// inject escape sequences into the terminal. Tabs become spaces.
+pub fn sanitize_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    for c in std.text.chars(text) {
+        if c == 9u32 {
+            out.push_byte(32)
+            changed = true
+        } else if c < 32u32 || (c >= 127u32 && c < 160u32) {
+            out.push_str("?")
+            changed = true
+        } else {
+            out.push_str(std.text.from_scalar(c))
+        }
+    }
+    if !changed { return text.clone() }
+    out.to_str() ?? ""
+}
+
+/// Display width in terminal columns.
+pub fn width_of(text: str) -> u64 { std.text.str_width(text) }
+
+/// Cuts text to at most `width` columns, adding a trailing ellipsis when cut.
+pub fn clip(text: str, width: u64) -> str {
+    if width_of(text) <= width { return text.clone() }
+    if width == 0 { return "" }
+    let budget = width - 1
+    let out = std.bytes.Bytes.new()
+    let used: u64 = 0
+    for c in std.text.chars(text) {
+        let w = std.text.char_width(c)
+        if used + w > budget { break }
+        out.push_str(std.text.from_scalar(c))
+        used = used + w
+    }
+    out.push_str("…")
+    out.to_str() ?? ""
+}
+
+/// Clips and pads text to exactly `width` columns.
+pub fn fit(text: str, width: u64) -> str {
+    let c = clip(text, width)
+    let w = width_of(c)
+    let out = std.bytes.Bytes.new()
+    out.push_str(c)
+    for _ in w..width { out.push_byte(32) }
+    out.to_str() ?? ""
+}
+
+pub fn spaces(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_byte(32) }
+    out.to_str() ?? ""
+}
+
+pub fn repeat_str(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+/// Right-aligns a number in `width` columns.
+pub fn pad_num(n: u64, width: u64) -> str {
+    let s = "$n"
+    let w = s.len()
+    if w >= width { return s }
+    "${spaces(width - w)}$s"
+}
+
+// ---------------------------------------------------------------- polish palette
+
+pub const NEON_HIGH_BG: str = "54;16;36"
+pub const NEON_MED_BG: str = "51;36;13"
+pub const NEON_LOW_BG: str = "16;38;51"
+pub const NEON_OK_BG: str = "13;46;24"
+pub const NEON_ROW: str = "28;20;46"
+pub const NEON_DIM_PURPLE: str = "107;79;148"
+pub const NEON_DIVIDER: str = "45;33;66"
+pub const NEON_OTHER: str = "200;192;216"
+pub const NEON_WHITE: str = "255;255;255"
+
+priv fn parse_triplet(rgb: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(3)
+    for part in rgb.split(";") {
+        let v: u64 = 0
+        let b: [u8] = part
+        for c in b {
+            if c >= 48u8 && c <= 57u8 { v = v * 10 + (c - 48u8).to_u64() }
+        }
+        out.push(std.num.min(v, 255))
+    }
+    if out.len() < 1 { out.push(0) }
+    if out.len() < 2 { out.push(0) }
+    if out.len() < 3 { out.push(0) }
+    out
+}
+
+priv fn lerp_chan(a: u64, b: u64, t: u64, scale: u64) -> u64 {
+    if scale == 0 { return a }
+    let tt = std.num.min(t, scale)
+    if b >= a { a + (b - a) * tt / scale } else { a - (a - b) * tt / scale }
+}
+
+/// Linear blend between two "R;G;B" colors; t runs from 0 (c1) to scale (c2).
+pub fn lerp_rgb(c1: str, c2: str, t: u64, scale: u64) -> str {
+    let a = parse_triplet(c1)
+    let b = parse_triplet(c2)
+    let r = lerp_chan(a[0], b[0], t, scale)
+    let g = lerp_chan(a[1], b[1], t, scale)
+    let bl = lerp_chan(a[2], b[2], t, scale)
+    "$r;$g;$bl"
+}
+
+/// Scales a color toward black; level 0 is black, level == scale is the color itself.
+pub fn dim_rgb(c: str, level: u64, scale: u64) -> str {
+    lerp_rgb("0;0;0", c, level, scale)
+}
+
+/// S1B Neon gradient loop: cyan -> purple -> pink -> cyan. pos is taken modulo span.
+pub fn neon_gradient(pos: u64, span: u64) -> str {
+    let s = if span < 3 { 3 } else { span }
+    let p = pos % s
+    let third = s / 3
+    if p < third { lerp_rgb(NEON_CYAN, NEON_PURPLE, p, third) }
+    else if p < third * 2 { lerp_rgb(NEON_PURPLE, NEON_PINK, p - third, third) }
+    else { lerp_rgb(NEON_PINK, NEON_CYAN, p - third * 2, s - third * 2) }
+}
+
+/// Calm gradient loop for clean captures: cyan -> green -> cyan.
+pub fn calm_gradient(pos: u64, span: u64) -> str {
+    let s = if span < 2 { 2 } else { span }
+    let p = pos % s
+    let half = s / 2
+    if p < half { lerp_rgb(NEON_CYAN, NEON_GREEN, p, half) }
+    else { lerp_rgb(NEON_GREEN, NEON_CYAN, p - half, s - half) }
+}
+
+/// Tinted severity pill colors: (foreground, background).
+pub fn pill_colors(label: str) -> (str, str) {
+    let l = std.text.ascii_lower_str(label)
+    if l == "high" { (NEON_PINK, NEON_HIGH_BG) }
+    else if l == "med" { (NEON_AMBER, NEON_MED_BG) }
+    else if l == "low" { (NEON_LOW, NEON_LOW_BG) }
+    else { (NEON_GREEN, NEON_OK_BG) }
+}
+
+pub fn method_color(method: str) -> str {
+    let m = std.text.ascii_lower_str(method)
+    if m == "get" { NEON_CYAN }
+    else if m == "post" { NEON_PURPLE }
+    else if m == "put" || m == "patch" { NEON_AMBER }
+    else if m == "delete" { NEON_PINK }
+    else { NEON_OTHER }
+}

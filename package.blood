@@ -1,0 +1,5 @@
+Package {
+    name: "v3in"
+    version: "0.1.0"
+    entry: "v3in.main"
+}

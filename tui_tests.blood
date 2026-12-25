@@ -1,0 +1,1043 @@
+namespace v3in
+
+priv const TUI_HAR: str = "{\"log\":{\"entries\":[{\"request\":{\"method\":\"GET\",\"url\":\"https://app.example.com/api/profile?access_token=DEMO_SECRET_TOKEN_12345&page=1\",\"headers\":[{\"name\":\"Origin\",\"value\":\"https://untrusted.example\"}]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"text/html\"},{\"name\":\"Set-Cookie\",\"value\":\"sid=demo-session-value; Path=/; SameSite=None\"},{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"https://untrusted.example\"},{\"name\":\"Access-Control-Allow-Credentials\",\"value\":\"true\"},{\"name\":\"Server\",\"value\":\"nginx/1.24.0\"}],\"content\":{\"text\":\"<html><body>token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U</body></html>\"}}},{\"request\":{\"method\":\"POST\",\"url\":\"https://api.example.com/v1/items\",\"headers\":[{\"name\":\"X-Api-Key\",\"value\":\"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"}]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"},{\"name\":\"Content-Security-Policy\",\"value\":\"default-src 'self'\"},{\"name\":\"Strict-Transport-Security\",\"value\":\"max-age=31536000\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"},{\"name\":\"Referrer-Policy\",\"value\":\"no-referrer\"}],\"content\":{\"text\":\"{\\\"ok\\\":true}\"}}},{\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.example.com/logo.png\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"image/png\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"}],\"content\":{\"text\":\"\"}}}]}}"
+
+priv fn tui_state() -> TuiState fails { ScanError } {
+    let entries = parse_capture(TUI_HAR, Format.Har)?
+    let findings = evaluate_all(entries)
+    new_state("sample.har", "har", build_tui_entries(entries, findings), Severity.Low)
+}
+
+priv fn press(mut s: TuiState, keys: str) {
+    for k in decode_keys(keys) { handle_key(mut s, k) }
+}
+
+priv fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27u8 && i + 1 < b.len() && b[i + 1] == 91u8 {
+            i = i + 2
+            while i < b.len() && !(b[i] >= 64u8 && b[i] <= 126u8) { i = i + 1 }
+            i = i + 1
+            continue
+        }
+        out.push_byte(b[i])
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn leaks_secret(text: str) -> bool {
+    std.text.contains(text, "DEMO_SECRET_TOKEN_12345") || std.text.contains(text, "demo-session-value") || std.text.contains(text, "QRSTUVWXYZ") || std.text.contains(text, "dozjgNryP4J3jVmNHl0w5N")
+}
+
+test "TUI j/k and arrows move the selection and stop at the ends" {
+    let s = tui_state()?
+    assert s.entries.len() == 3
+    assert s.selected == 0
+    press(mut s, "k")
+    assert s.selected == 0
+    press(mut s, "j")
+    assert s.selected == 1
+    press(mut s, "j")
+    assert s.selected == 2
+    press(mut s, "j")
+    assert s.selected == 2
+    press(mut s, "k")
+    assert s.selected == 1
+    handle_key(mut s, Key.Down)
+    assert s.selected == 2
+    handle_key(mut s, Key.Up)
+    assert s.selected == 1
+}
+
+test "TUI g and G jump to the top and bottom of the list" {
+    let s = tui_state()?
+    press(mut s, "G")
+    assert s.selected == 2
+    press(mut s, "g")
+    assert s.selected == 0
+    press(mut s, "jG")
+    assert s.selected == 2
+    press(mut s, "gj")
+    assert s.selected == 1
+}
+
+test "TUI Tab switches focus and j/k then scroll the inspector" {
+    let s = tui_state()?
+    assert !s.focus_detail
+    handle_key(mut s, Key.Tab)
+    assert s.focus_detail
+    press(mut s, "jj")
+    assert s.selected == 0
+    assert s.detail_scroll == 2
+    press(mut s, "k")
+    assert s.detail_scroll == 1
+    press(mut s, "g")
+    assert s.detail_scroll == 0
+    handle_key(mut s, Key.Tab)
+    assert !s.focus_detail
+    press(mut s, "j")
+    assert s.selected == 1
+    assert s.detail_scroll == 0
+}
+
+test "TUI 1/2/3 filter by severity and 0 resets the filter and search" {
+    let s = tui_state()?
+    assert visible_indices(s).len() == 3
+    press(mut s, "3")
+    assert s.min_severity is .Low
+    press(mut s, "1")
+    assert s.min_severity is .High
+    let high = visible_indices(s)
+    assert high.len() == 2
+    assert high[0] == 0
+    assert high[1] == 1
+    press(mut s, "G")
+    assert s.selected == 1
+    press(mut s, "2")
+    assert s.min_severity is .Med
+    assert s.selected == 0
+    // The image entry lacks HSTS, a med finding, so all three stay visible.
+    assert visible_indices(s).len() == 3
+    press(mut s, "1")
+    assert visible_indices(s).len() == 2
+    press(mut s, "3")
+    assert s.min_severity is .Low
+    assert visible_indices(s).len() == 3
+    press(mut s, "2")
+    press(mut s, "/logo\r")
+    assert s.query == "logo"
+    press(mut s, "0")
+    assert s.min_severity is .Low
+    assert s.query == ""
+    assert visible_indices(s).len() == 3
+}
+
+test "TUI / search filters live and Esc clears it" {
+    let s = tui_state()?
+    press(mut s, "/")
+    assert s.searching
+    press(mut s, "items")
+    assert s.query == "items"
+    let shown = visible_indices(s)
+    assert shown.len() == 1
+    assert shown[0] == 1
+    press(mut s, "")
+    assert s.query == ""
+    press(mut s, "PROFILE")
+    assert visible_indices(s).len() == 1
+    assert visible_indices(s)[0] == 0
+    press(mut s, "")
+    assert s.query == ""
+    press(mut s, "it")
+    // "it" also matches messages such as "missing Strict-Transport-Security".
+    assert visible_indices(s).len() == 3
+    press(mut s, "")
+    press(mut s, "items")
+    assert s.query == "items"
+    assert visible_indices(s).len() == 1
+    press(mut s, "\x7f")
+    assert s.query == "item"
+    // Letters typed while searching are query text, so q does not quit here.
+    press(mut s, "q")
+    assert !s.quit
+    assert s.query == "itemq"
+    assert visible_indices(s).len() == 0
+    handle_key(mut s, Key.Esc)
+    assert !s.searching
+    assert s.query == ""
+    assert visible_indices(s).len() == 3
+    press(mut s, "/cdn\r")
+    assert !s.searching
+    assert s.query == "cdn"
+    assert visible_indices(s).len() == 1
+    handle_key(mut s, Key.Esc)
+    assert s.query == ""
+    assert visible_indices(s).len() == 3
+    press(mut s, "q")
+    assert s.quit
+}
+
+test "TUI frames use S1B Neon colors, rounded borders and a wide URL column" {
+    let s = tui_state()?
+    let frame = render_frame(s, 110, 30)
+    assert std.text.contains(frame, fg(NEON_CYAN))
+    assert std.text.contains(frame, fg(NEON_PURPLE))
+    assert std.text.contains(frame, fg(NEON_PINK))
+    assert std.text.contains(frame, fg(NEON_AMBER))
+    assert std.text.contains(frame, bg(NEON_BG))
+    let plain = strip_ansi(frame)
+    assert std.text.contains(plain, "╭")
+    assert std.text.contains(plain, "╰")
+    assert std.text.contains(plain, "│")
+    assert std.text.contains(plain, "● Entries 3/3")
+    assert std.text.contains(plain, "Inspector")
+    assert std.text.contains(plain, "HIGH 5")
+    // At 110 columns the first URL is readable well past the host name.
+    assert std.text.contains(plain, "https://app.example.com/api/profile")
+    assert !std.text.contains(plain, "https://app.example.c…")
+    let rows = plain.split("\r\n")
+    assert rows.len() == 30
+    for row in rows { assert width_of(row) == 110 }
+    handle_key(mut s, Key.Tab)
+    let focused = strip_ansi(render_frame(s, 110, 30))
+    assert std.text.contains(focused, "● Inspector")
+    assert std.text.contains(focused, "○ Entries 3/3")
+    press(mut s, "\t1")
+    let filtered = strip_ansi(render_frame(s, 110, 30))
+    assert std.text.contains(filtered, "filter: high+")
+    press(mut s, "/items")
+    let searched = strip_ansi(render_frame(s, 110, 30))
+    assert std.text.contains(searched, "search: items")
+    assert std.text.contains(searched, "POST https://api.example.com/v1/items")
+}
+
+test "TUI frames and scan reports never show raw secrets" {
+    let s = tui_state()?
+    let frames = std.bytes.Bytes.new()
+    frames.push_str(render_frame(s, 110, 30))
+    for _ in 0..3 {
+        frames.push_str(render_frame(s, 110, 30))
+        press(mut s, "j")
+    }
+    press(mut s, "g/ghp")
+    frames.push_str(render_frame(s, 80, 24))
+    frames.push_str(render_frame(s, 160, 40))
+    let all = frames.to_str() ?? ""
+    assert !leaks_secret(all)
+    assert std.text.contains(strip_ansi(all), "[redacted]")
+    let entries = parse_capture(TUI_HAR, Format.Har)?
+    let findings = evaluate_all(entries)
+    findings.sort_by({ (a: Finding, b: Finding) -> Ordering => b.severity.rank().cmp(a.severity.rank()) })
+    let report = build_report("sample.har", "har", entries.len(), Severity.Low, findings)
+    assert !leaks_secret(render_styled(report))
+    assert !leaks_secret(render_text(report))
+    assert !leaks_secret(render_json(report))
+}
+
+test "styled scan uses S1B Neon colors and plain scan has no escapes" {
+    let entries = parse_capture(TUI_HAR, Format.Har)?
+    let findings = evaluate_all(entries)
+    let report = build_report("sample.har", "har", entries.len(), Severity.Low, findings)
+    let styled = render_styled(report)
+    let plain = render_text(report)
+    assert std.text.contains(styled, "\x1b[")
+    assert std.text.contains(styled, fg(NEON_PINK))
+    assert std.text.contains(styled, fg(NEON_PURPLE))
+    assert std.text.contains(styled, "╭")
+    assert !std.text.contains(plain, "\x1b")
+    assert std.text.contains(plain, "v3in: sample.har (har), 3 entries scanned")
+    assert strip_ansi(styled) != plain
+}
+
+test "scan colors only on a terminal without --no-color, NO_COLOR or a dumb TERM" {
+    assert color_enabled(false, true, Option.None, Option.Some("xterm-256color"))
+    assert color_enabled(false, true, Option.None, Option.None)
+    assert color_enabled(false, true, Option.Some(""), Option.Some("xterm-256color"))
+    assert !color_enabled(true, true, Option.None, Option.Some("xterm-256color"))
+    assert !color_enabled(false, false, Option.None, Option.Some("xterm-256color"))
+    assert !color_enabled(false, true, Option.Some("1"), Option.Some("xterm-256color"))
+    assert !color_enabled(false, true, Option.None, Option.Some("dumb"))
+    let parsed = cli.parse<Cmd>(["scan", "dump.har", "--no-color"])?
+    match parsed {
+        Cmd.Scan(s) => assert s.no_color,
+        Cmd.Tui(_) => assert false,
+    }
+}
+
+test "styled and plain scan runs keep exit codes and JSON stays pure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/tui.har", std.bytes.of_str(TUI_HAR))?
+        assert run_scan(Options { file: "/tui.har", json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: true }) == 2
+        let styled = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(styled, "\x1b[")
+        assert std.text.contains(styled, fg(NEON_PINK))
+        assert !leaks_secret(styled)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_scan(Options { file: "/tui.har", json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 2
+        let plain = std.sys.Stdio.Capture.stdout_text()?
+        assert !std.text.contains(plain, "\x1b")
+        assert !leaks_secret(plain)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_scan(Options { file: "/tui.har", json: true, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 2
+        let js = std.sys.Stdio.Capture.stdout_text()?
+        assert !std.text.contains(js, "\x1b")
+        assert std.text.contains(js, "\"entries_scanned\": 3")
+        assert !leaks_secret(js)
+    }
+}
+
+// ---------------------------------------------------------------- polish coverage
+
+priv fn plain_lines(segs: Vec<Vec<Seg>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in segs {
+        let b = std.bytes.Bytes.new()
+        for sg in line { b.push_str(sg.text) }
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+priv fn frame_rows(s: TuiState, w: u64, h: u64) -> Vec<str> {
+    let plain = strip_ansi(render_frame(s, w, h))
+    let rows: Vec<str> = []
+    for r in plain.split("\r\n") { rows.push(r.clone()) }
+    rows
+}
+
+priv fn assert_frame_shape(s: TuiState, w: u64, h: u64) {
+    let rows = frame_rows(s, w, h)
+    assert rows.len() == h
+    for row in rows { assert width_of(row) == w }
+}
+
+priv fn many_state() -> TuiState fails { ScanError } {
+    let har = std.bytes.Bytes.new()
+    har.push_str("{\"log\":{\"entries\":[")
+    for i in 0..24 {
+        if i > 0 { har.push_str(",") }
+        if i == 20 {
+            har.push_str("{\"request\":{\"method\":\"GET\",\"url\":\"https://app.example.com/api/export?access_token=DEMO_SECRET_TOKEN_12345\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"}],\"content\":{\"text\":\"{}\"}}}")
+        } else {
+            har.push_str("{\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.example.com/assets/item-$i.png\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"image/png\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"}],\"content\":{\"text\":\"\"}}}")
+        }
+    }
+    har.push_str("]}}")
+    let entries = parse_capture(har.to_str() ?? "", Format.Har)?
+    let findings = evaluate_all(entries)
+    new_state("many.har", "har", build_tui_entries(entries, findings), Severity.Low)
+}
+
+priv fn selected_entry(s: TuiState) -> u64 {
+    let vis = visible_indices(s)
+    if vis.len() == 0 { return 0 }
+    vis[s.selected]
+}
+
+test "TUI inspector wraps long URLs, messages, evidence and headers without cutting them" {
+    let s = tui_state()?
+    let e = s.entries[0]
+    let width: u64 = 30
+    let lines = plain_lines(detail_lines(s, e, width))
+    assert lines.len() > 12
+    for l in lines { assert width_of(l) <= width }
+    let joined = std.bytes.Bytes.new()
+    for l in lines {
+        joined.push_str(l)
+        joined.push_str("\n")
+    }
+    let text = joined.to_str() ?? ""
+    let flat = std.bytes.Bytes.new()
+    for l in lines { flat.push_str(l.trim()) }
+    let flat = (flat.to_str() ?? "").replace(" ", "")
+    // Nothing is clipped with an ellipsis; long content continues on the next line.
+    assert !std.text.contains(text, "…")
+    // Long URL wraps and keeps its redacted query intact.
+    assert !std.text.contains(lines[0], "access_token=[redacted]&page=1")
+    assert std.text.contains(flat, "access_token=[redacted]")
+    assert std.text.contains(flat, "&page=1")
+    // Long message wraps with a hanging indent under the message text.
+    assert std.text.contains(flat, "Access-Control-Allow-OriginreflectstherequestOrigin")
+    let msg_wrapped = false
+    let i: u64 = 0
+    for l in lines {
+        if std.text.contains(l, "[CORS-002]") && i + 1 < lines.len() {
+            let next = lines[i + 1]
+            if std.text.starts_with(next, "                   ") && next.trim().len() > 0 { msg_wrapped = true }
+        }
+        i = i + 1
+    }
+    assert msg_wrapped
+    // Evidence and header values are present in full.
+    assert std.text.contains(flat, "evidence:access-control-allow-origin:")
+    assert std.text.contains(flat, "https://untrusted.example")
+    assert std.text.contains(flat, "Set-Cookie:sid=[redacted];Path=/;")
+    assert std.text.contains(flat, "SameSite=None")
+    assert std.text.contains(flat, "Origin:https://untrusted.example")
+    assert !leaks_secret(text)
+    // A wide inspector keeps short lines on one row.
+    let wide = plain_lines(detail_lines(s, e, 120))
+    let one_line = false
+    for l in wide {
+        if std.text.contains(l, "Access-Control-Allow-Origin reflects the request Origin with credentials allowed") { one_line = true }
+    }
+    assert one_line
+    // Narrow widths never overflow either.
+    for w in [12u64, 18, 24, 40] {
+        for l in plain_lines(detail_lines(s, e, w)) { assert width_of(l) <= w }
+    }
+}
+
+test "TUI frames keep the exact visible width on every row at 140x36 and 90x26" {
+    let s = tui_state()?
+    for size in [(140u64, 36u64), (90u64, 26u64)] {
+        let w = size.0
+        let h = size.1
+        s.intro_ticks = 0
+        assert_frame_shape(s, w, h)
+        let rows = frame_rows(s, w, h)
+        assert std.text.starts_with(rows[0], "╭")
+        assert std.text.ends_with(rows[0], "╮")
+        assert std.text.starts_with(rows[1], "│")
+        assert std.text.ends_with(rows[1], "│")
+        assert std.text.contains(rows[1], "◈ v3in")
+        assert std.text.contains(rows[1], "HIGH 5")
+        assert std.text.starts_with(rows[2], "╰")
+        assert std.text.ends_with(rows[2], "╯")
+        assert std.text.contains(rows[0], "◆ Traffic 3")
+        assert std.text.contains(rows[0], "◇ Heatmap")
+        assert std.text.contains(rows[0], "◇ Secrets 5")
+        assert std.text.contains(rows[3], "◈ RISK SCOPE")
+        assert std.text.contains(rows[4], "3 req")
+        assert std.text.contains(rows[5], "● Entries 3/3")
+        assert std.text.contains(rows[h - 1], "anim: on")
+        assert std.text.contains(rows[5], "○ Inspector")
+        assert std.text.ends_with(rows[5], "╮")
+        assert std.text.starts_with(rows[h - 2], "╰")
+        assert std.text.ends_with(rows[h - 2], "╯")
+        // Every pane row has both pane borders.
+        for r in 6..h - 2 {
+            assert std.text.starts_with(rows[r], "│")
+            assert std.text.ends_with(rows[r], "│")
+            assert rows[r].split("│").len() == 5
+        }
+        handle_key(mut s, Key.Tab)
+        assert_frame_shape(s, w, h)
+        handle_key(mut s, Key.Tab)
+        press(mut s, "?")
+        assert_frame_shape(s, w, h)
+        press(mut s, "?s")
+        assert_frame_shape(s, w, h)
+        press(mut s, "sa/zzqq")
+        assert_frame_shape(s, w, h)
+        handle_key(mut s, Key.Esc)
+        press(mut s, "jja")
+        for _ in 0..40 { advance_tick(mut s) }
+        assert_frame_shape(s, w, h)
+        press(mut s, "g")
+    }
+    // Intro sweep frames are aligned too.
+    let fresh = tui_state()?
+    assert_frame_shape(fresh, 140, 36)
+    assert_frame_shape(fresh, 90, 26)
+}
+
+test "TUI s toggles risk sorting and keeps the selected entry" {
+    let s = many_state()?
+    assert s.entries.len() == 24
+    assert !s.sort_risk
+    let order = visible_indices(s)
+    assert order[0] == 0
+    assert order[20] == 20
+    let top0 = entry_top_severity(s.entries[20], Severity.Low)
+    assert top0 is .Some(Severity.High)
+    press(mut s, "s")
+    assert s.sort_risk
+    let risk = visible_indices(s)
+    assert risk.len() == 24
+    assert risk[0] == 20
+    assert selected_entry(s) == 0
+    let plain = strip_ansi(render_frame(s, 140, 36))
+    assert std.text.contains(plain, "sort: risk")
+    let risk_rows = frame_rows(s, 140, 36)
+    assert std.text.contains(risk_rows[6], "  20 GET")
+    assert std.text.contains(risk_rows[7], "   0 GET")
+    assert !leaks_secret(plain)
+    // Ties keep capture order.
+    assert risk[1] < risk[2]
+    press(mut s, "j")
+    let before = selected_entry(s)
+    press(mut s, "s")
+    assert !s.sort_risk
+    assert selected_entry(s) == before
+    assert visible_indices(s)[0] == 0
+    assert std.text.contains(strip_ansi(render_frame(s, 140, 36)), "sort: order")
+}
+
+test "TUI ? opens the help modal with a clean margin and ? or Esc closes it" {
+    let s = tui_state()?
+    press(mut s, "?")
+    assert s.help
+    for size in [(140u64, 36u64), (90u64, 26u64)] {
+        let w = size.0
+        let rows = frame_rows(s, w, size.1)
+        let top = 0
+        let found = false
+        let y: u64 = 0
+        for row in rows {
+            if std.text.contains(row, "◈ help") {
+                top = y
+                found = true
+            }
+            y = y + 1
+        }
+        assert found
+        let box_w: u64 = 58
+        let x0 = (w - box_w) / 2
+        let cols: Vec<str> = []
+        for c in std.text.chars(rows[top]) { cols.push(std.text.from_scalar(c)) }
+        assert cols.len() == w
+        assert cols[x0] == "╭"
+        assert cols[x0 + box_w - 1] == "╮"
+        assert cols[x0 - 1] == " "
+        assert cols[x0 + box_w] == " "
+        let body: Vec<str> = []
+        for c in std.text.chars(rows[top + 1]) { body.push(std.text.from_scalar(c)) }
+        assert body[x0] == "│"
+        assert body[x0 + box_w - 1] == "│"
+        assert body[x0 - 1] == " "
+        assert body[x0 + box_w] == " "
+        let all = strip_ansi(render_frame(s, w, size.1))
+        assert std.text.contains(all, "toggle animations")
+        assert std.text.contains(all, "sort: capture order or risk")
+        assert std.text.contains(all, "Esc, ? or Enter closes")
+    }
+    // Keys other than close/quit are ignored while help is open.
+    press(mut s, "jjs")
+    assert s.help
+    assert s.selected == 0
+    assert !s.sort_risk
+    press(mut s, "?")
+    assert !s.help
+    assert !std.text.contains(strip_ansi(render_frame(s, 90, 26)), "◈ help")
+    press(mut s, "?")
+    handle_key(mut s, Key.Esc)
+    assert !s.help
+    press(mut s, "?q")
+    assert s.quit
+}
+
+test "TUI PgUp/PgDn and Ctrl-u/Ctrl-d page the list and the inspector" {
+    let s = many_state()?
+    s.list_rows = 10
+    handle_key(mut s, Key.PageDown)
+    assert s.selected == 9
+    handle_key(mut s, Key.PageDown)
+    assert s.selected == 18
+    handle_key(mut s, Key.PageDown)
+    assert s.selected == 23
+    handle_key(mut s, Key.PageUp)
+    assert s.selected == 14
+    handle_key(mut s, Key.CtrlD)
+    assert s.selected == 18
+    handle_key(mut s, Key.CtrlU)
+    assert s.selected == 14
+    handle_key(mut s, Key.CtrlU)
+    handle_key(mut s, Key.CtrlU)
+    handle_key(mut s, Key.CtrlU)
+    assert s.selected == 2
+    handle_key(mut s, Key.CtrlU)
+    assert s.selected == 0
+    handle_key(mut s, Key.PageUp)
+    assert s.selected == 0
+    // Decoded escape sequences reach the same handlers.
+    for k in decode_keys("\x1b[6~") { handle_key(mut s, k) }
+    assert s.selected == 9
+    for k in decode_keys("\x1b[5~") { handle_key(mut s, k) }
+    assert s.selected == 0
+    for k in decode_keys("\x04") { handle_key(mut s, k) }
+    assert s.selected == 4
+    for k in decode_keys("\x15") { handle_key(mut s, k) }
+    assert s.selected == 0
+    // With the inspector focused, paging scrolls the detail instead.
+    press(mut s, "g")
+    handle_key(mut s, Key.Tab)
+    assert s.focus_detail
+    handle_key(mut s, Key.PageDown)
+    assert s.selected == 0
+    assert s.detail_scroll == 9
+    handle_key(mut s, Key.CtrlU)
+    assert s.detail_scroll == 5
+    handle_key(mut s, Key.PageUp)
+    assert s.detail_scroll == 0
+    handle_key(mut s, Key.CtrlD)
+    assert s.detail_scroll == 4
+    assert s.selected == 0
+}
+
+test "TUI shows an empty state when the filter or search matches nothing" {
+    let s = tui_state()?
+    press(mut s, "/zzqq")
+    assert visible_indices(s).len() == 0
+    for size in [(140u64, 36u64), (90u64, 26u64)] {
+        let plain = strip_ansi(render_frame(s, size.0, size.1))
+        assert std.text.contains(plain, "No entries match")
+        assert std.text.contains(plain, "No entry selected")
+        assert std.text.contains(plain, "Entries 0/3")
+        assert !leaks_secret(plain)
+        assert_frame_shape(s, size.0, size.1)
+    }
+    handle_key(mut s, Key.PageDown)
+    assert s.selected == 0
+    handle_key(mut s, Key.Esc)
+    assert visible_indices(s).len() == 3
+    assert !std.text.contains(strip_ansi(render_frame(s, 140, 36)), "No entries match")
+}
+
+test "TUI a toggles animations and ticks advance the pulse only while enabled" {
+    let s = tui_state()?
+    s.intro_ticks = 0
+    assert s.anim_enabled
+    let f0 = render_frame(s, 140, 36)
+    advance_tick(mut s)
+    assert s.tick == 1
+    let f1 = render_frame(s, 140, 36)
+    assert f0 != f1
+    // The layout stays put while the pulse glyphs and colors move.
+    let after_rows = strip_ansi(f1).split("\r\n")
+    let before_rows = strip_ansi(f0).split("\r\n")
+    assert after_rows.len() == before_rows.len()
+    for r in 0..after_rows.len() {
+        assert width_of(after_rows[r]) == width_of(before_rows[r])
+        // Row 1 breathes and rows 3-4 carry the oscilloscope sweep; everything else is static text.
+        if r != 1 && r != 3 && r != 4 { assert after_rows[r].replace("◉", "●") == before_rows[r].replace("◉", "●") }
+    }
+    press(mut s, "a")
+    assert !s.anim_enabled
+    assert s.flash_ticks == 0
+    assert std.text.contains(strip_ansi(render_frame(s, 140, 36)), "anim: off")
+    let p0 = render_frame(s, 140, 36)
+    for _ in 0..7 { advance_tick(mut s) }
+    assert s.tick == 8
+    assert render_frame(s, 140, 36) == p0
+    press(mut s, "a")
+    assert s.anim_enabled
+    press(mut s, "j")
+    assert std.text.contains(strip_ansi(render_frame(s, 140, 36)), "anim: on")
+    // Moving the selection starts the entry-change flash, which fades over ticks.
+    assert s.flash_ticks == 4
+    let flash0 = render_frame(s, 140, 36)
+    advance_tick(mut s)
+    assert s.flash_ticks == 3
+    assert render_frame(s, 140, 36) != flash0
+    for _ in 0..3 { advance_tick(mut s) }
+    assert s.flash_ticks == 0
+    // Startup sweep counts down.
+    let fresh = tui_state()?
+    assert fresh.intro_ticks == 6
+    advance_tick(mut fresh)
+    assert fresh.intro_ticks == 5
+    press(mut fresh, "j")
+    assert fresh.intro_ticks == 0
+}
+
+test "TUI polished frames, help and sorted views never show raw secrets" {
+    let s = tui_state()?
+    let all = std.bytes.Bytes.new()
+    let keys: Vec<str> = ["", "?", "?", "s", "j", "a", "\t", "\x1b[6~", "G", "/", "ghp", "\r", "\x1b", "1", "0"]
+    for k in keys {
+        press(mut s, k)
+        for _ in 0..5 { advance_tick(mut s) }
+        all.push_str(render_frame(s, 140, 36))
+        all.push_str(render_frame(s, 90, 26))
+        all.push_str(render_frame(s, 60, 16))
+    }
+    let text = all.to_str() ?? ""
+    assert !leaks_secret(text)
+    assert std.text.contains(strip_ansi(text), "[redacted]")
+    let m = many_state()?
+    press(mut m, "s?")
+    let sorted = render_frame(m, 140, 36)
+    assert !leaks_secret(sorted)
+    press(mut m, "?")
+    // Risk sort keeps the selection on entry 0, so jump to the riskiest entry.
+    press(mut m, "g")
+    assert selected_entry(m) == 20
+    let shown = std.bytes.Bytes.new()
+    for _ in 0..24 {
+        shown.push_str(render_frame(m, 140, 36))
+        shown.push_str(render_frame(m, 90, 26))
+        press(mut m, "j")
+    }
+    let shown_text = shown.to_str() ?? ""
+    assert !leaks_secret(shown_text)
+    // The redacted query may wrap across inspector rows, so compare without line breaks.
+    let flat_shown = std.bytes.Bytes.new()
+    for row in strip_ansi(shown_text).replace("\r", "").split("\n") {
+        for part in row.split("│") { flat_shown.push_str(part.trim()) }
+    }
+    let flat_shown = (flat_shown.to_str() ?? "").replace(" ", "")
+    assert std.text.contains(flat_shown, "access_token=[redacted]")
+}
+
+// ---------------------------------------------------------------- cyberdeck views
+
+priv fn mouse(btn: u64, x: u64, y: u64) -> Key { Key.Mouse { btn, x, y, press: true } }
+
+priv fn assert_bordered_panel(s: TuiState, w: u64, h: u64) {
+    assert_frame_shape(s, w, h)
+    let rows = frame_rows(s, w, h)
+    assert std.text.starts_with(rows[3], "╭")
+    assert std.text.ends_with(rows[3], "╮")
+    for r in 4..h - 2 {
+        assert std.text.starts_with(rows[r], "│")
+        assert std.text.ends_with(rows[r], "│")
+    }
+    assert std.text.starts_with(rows[h - 2], "╰")
+    assert std.text.ends_with(rows[h - 2], "╯")
+}
+
+test "TUI ] [ v and F1-F3 switch views while 1/2/3/0 keep filtering" {
+    let s = tui_state()?
+    assert s.tab == 0
+    press(mut s, "]")
+    assert s.tab == 1
+    press(mut s, "]")
+    assert s.tab == 2
+    press(mut s, "]")
+    assert s.tab == 0
+    press(mut s, "[")
+    assert s.tab == 2
+    press(mut s, "v")
+    assert s.tab == 0
+    press(mut s, "v")
+    assert s.tab == 1
+    press(mut s, "\x1bOP")
+    assert s.tab == 0
+    press(mut s, "\x1bOQ")
+    assert s.tab == 1
+    press(mut s, "\x1bOR")
+    assert s.tab == 2
+    press(mut s, "\x1b[11~")
+    assert s.tab == 0
+    press(mut s, "\x1b[12~")
+    assert s.tab == 1
+    press(mut s, "\x1b[13~")
+    assert s.tab == 2
+    let keys = decode_keys("\x1bOP\x1bOQ\x1bOR\x1b[11~\x1b[12~\x1b[13~\x1b[5~")
+    assert keys.len() == 7
+    assert keys[0] is .F1
+    assert keys[1] is .F2
+    assert keys[2] is .F3
+    assert keys[3] is .F1
+    assert keys[4] is .F2
+    assert keys[5] is .F3
+    assert keys[6] is .PageUp
+    // Severity shortcuts stay global.
+    press(mut s, "1")
+    assert s.tab == 2
+    assert s.min_severity is .High
+    press(mut s, "0")
+    assert s.min_severity is .Low
+    // / always searches the Traffic list.
+    press(mut s, "/api")
+    assert s.tab == 0
+    assert s.searching
+    assert s.query == "api"
+    handle_key(mut s, Key.F2)
+    assert !s.searching
+    assert s.tab == 1
+    assert s.query == "api"
+    // Esc leaves a view for Traffic.
+    handle_key(mut s, Key.Esc)
+    assert s.tab == 0
+    assert s.quit == false
+    press(mut s, "]q")
+    assert s.quit
+}
+
+test "TUI Heatmap shows every rule family and host with exact widths at 140x36 and 90x26" {
+    let s = tui_state()?
+    s.intro_ticks = 0
+    press(mut s, "]")
+    for size in [(140u64, 36u64), (90u64, 26u64)] {
+        let w = size.0
+        let h = size.1
+        s.view_width = w
+        s.view_height = h
+        assert_bordered_panel(s, w, h)
+        let rows = frame_rows(s, w, h)
+        assert std.text.contains(rows[0], "◆ Heatmap")
+        assert std.text.contains(rows[0], "◇ Traffic")
+        assert std.text.contains(rows[3], "Rule Matrix & Host Risk Heatmap")
+        assert std.text.contains(rows[h - 1], "anim: on")
+        assert std.text.contains(rows[h - 1], "Enter jump")
+        let raw = render_frame(s, w, h)
+        let plain = strip_ansi(raw)
+        for r in rule_catalog() { assert std.text.contains(plain, r.0) }
+        assert std.text.contains(plain, "Rule matrix")
+        assert std.text.contains(plain, "Host / origin risk")
+        assert std.text.contains(plain, "app.example.com")
+        assert std.text.contains(plain, "api.example.com")
+        assert std.text.contains(plain, "cdn.example.com")
+        assert std.text.contains(plain, "█")
+        assert std.text.contains(plain, "▄▀")
+        assert std.text.contains(plain, "Enter jump")
+        assert !leaks_secret(raw)
+        press(mut s, "G")
+        assert s.heat_sel == 12
+        assert_bordered_panel(s, w, h)
+        for _ in 0..17 { advance_tick(mut s) }
+        assert_bordered_panel(s, w, h)
+        press(mut s, "a")
+        assert_bordered_panel(s, w, h)
+        press(mut s, "a?")
+        assert_frame_shape(s, w, h)
+        press(mut s, "?g")
+        assert s.heat_sel == 0
+    }
+    let stats = rule_stats(s)
+    assert stats.len() == 10
+    assert stats[0].id == "SEC-001"
+    assert stats[0].count == 1
+    assert stats[0].top == 3
+    assert stats[1].count == 2
+    assert stats[9].id == "INF-001"
+    assert stats[9].count == 1
+    assert stats[9].top == 1
+    let hosts = host_stats(s)
+    assert hosts.len() == 3
+    assert hosts[0].host == "app.example.com"
+    assert hosts[0].high == 4
+    assert hosts[1].host == "api.example.com"
+    assert hosts[2].host == "cdn.example.com"
+    assert hosts[2].high == 0
+    assert host_of("https://user:pw@h.example:8443/x?y#z") == "h.example:8443"
+    assert host_of("http://plain.example?q=1") == "plain.example"
+    assert host_of("/relative/path") == "(no host)"
+    // Half-block bars: full cells, a quarter remainder and a dotted track.
+    let bar = neon_bar(s, 3, 8, 4, 0)
+    let txt = std.bytes.Bytes.new()
+    for b in bar { txt.push_str(b.text) }
+    assert (txt.to_str() ?? "") == "█▒··"
+    assert view_count(s) == 13
+}
+
+test "TUI Enter on a Heatmap rule or host jumps to matching Traffic entries" {
+    let s = tui_state()?
+    press(mut s, "]j")
+    assert s.heat_sel == 1
+    handle_key(mut s, Key.Enter)
+    assert s.tab == 0
+    assert !s.focus_detail
+    assert s.query == "SEC-002"
+    assert visible_indices(s).len() == 2
+    press(mut s, "0")
+    assert s.query == ""
+    press(mut s, "]G")
+    assert s.heat_sel == 12
+    press(mut s, "\r")
+    assert s.tab == 0
+    assert s.query == "cdn.example.com"
+    assert visible_indices(s).len() == 1
+    assert selected_entry(s) == 2
+    // A rule hidden by the severity filter widens it so the jump shows matches.
+    press(mut s, "01]g")
+    for _ in 0..7 { press(mut s, "j") }
+    assert s.heat_sel == 7
+    handle_key(mut s, Key.Enter)
+    assert s.query == "HDR-003"
+    assert s.min_severity is .Low
+    assert visible_indices(s).len() >= 1
+    // Each view keeps its own selection.
+    press(mut s, "]")
+    assert s.heat_sel == 7
+}
+
+test "TUI Secrets vault lists redacted findings and Enter focuses the entry" {
+    let s = tui_state()?
+    s.intro_ticks = 0
+    let items = vault_items(s)
+    assert items.len() == 5
+    assert items[0].group == 0
+    assert std.text.starts_with(items[0].finding.id, "SEC-")
+    assert std.text.starts_with(items[1].finding.id, "SEC-")
+    assert items[2].finding.id == "SEC-002"
+    assert items[2].pos == 1
+    assert items[3].group == 1
+    assert items[4].group == 1
+    for it in items { assert !leaks_secret(it.finding.evidence) }
+    press(mut s, "]]")
+    assert s.tab == 2
+    let all = std.bytes.Bytes.new()
+    for size in [(140u64, 36u64), (90u64, 26u64), (60u64, 16u64)] {
+        let w = size.0
+        let h = size.1
+        s.view_width = w
+        s.view_height = h
+        assert_bordered_panel(s, w, h)
+        for _ in 0..5 {
+            all.push_str(render_frame(s, w, h))
+            press(mut s, "j")
+            advance_tick(mut s)
+            assert_frame_shape(s, w, h)
+        }
+        press(mut s, "g")
+    }
+    let raw = all.to_str() ?? ""
+    assert !leaks_secret(raw)
+    let plain = strip_ansi(raw)
+    assert std.text.contains(plain, "Secrets & Redaction Vault")
+    assert std.text.contains(plain, "vault sealed")
+    assert std.text.contains(plain, "[redacted]")
+    assert std.text.contains(plain, "Cookie & CORS high risk")
+    for id in ["SEC-001", "SEC-002", "CKY-001", "CORS-002"] { assert std.text.contains(plain, id) }
+    s.view_width = 140
+    s.view_height = 36
+    press(mut s, "gjj")
+    assert s.vault_sel == 2
+    handle_key(mut s, Key.Enter)
+    assert s.tab == 0
+    assert s.focus_detail
+    assert selected_entry(s) == 1
+    // A jump to an entry hidden by the search clears it first.
+    press(mut s, "/cdn\r")
+    assert visible_indices(s).len() == 1
+    press(mut s, "]]g\r")
+    assert s.tab == 0
+    assert s.query == ""
+    assert s.focus_detail
+    assert selected_entry(s) == 0
+    // A clean capture shows an empty, sealed vault.
+    let clean = many_state()?
+    press(mut clean, "\x1b[13~")
+    let cplain = strip_ansi(render_frame(clean, 140, 36))
+    assert std.text.contains(cplain, "SEC-001")
+    assert vault_items(clean).len() == 1
+}
+
+test "TUI SGR mouse reports select tabs, rows and panes and the wheel scrolls" {
+    let keys = decode_keys("\x1b[<0;12;1M\x1b[<0;12;1m\x1b[<64;10;10M\x1b[<65;10;10M")
+    assert keys.len() == 4
+    assert keys[0] == Key.Mouse { btn: 0, x: 12, y: 1, press: true }
+    assert keys[1] == Key.Mouse { btn: 0, x: 12, y: 1, press: false }
+    assert keys[2] == mouse(64, 10, 10)
+    assert keys[3] == mouse(65, 10, 10)
+    assert decode_keys("\x1b[<0;12M")[0] is .Other
+    assert escape_incomplete("\x1b[<65;140;3")
+    assert !escape_incomplete("\x1b[<65;140;36M")
+    let s = tui_state()?
+    s.view_width = 140
+    s.view_height = 36
+    let spans = tab_spans(s, 140)
+    assert spans.len() == 3
+    let row0: Vec<str> = []
+    for c in std.text.chars(frame_rows(s, 140, 36)[0]) { row0.push(std.text.from_scalar(c)) }
+    assert row0[spans[1].0] == "┤"
+    assert row0[spans[1].1 - 1] == "├"
+    // Click tabs (1-based coordinates); releases are ignored.
+    handle_key(mut s, mouse(0, spans[1].0 + 3, 1))
+    assert s.tab == 1
+    handle_key(mut s, Key.Mouse { btn: 0, x: spans[2].0 + 3, y: 1, press: false })
+    assert s.tab == 1
+    handle_key(mut s, mouse(0, spans[2].0 + 3, 1))
+    assert s.tab == 2
+    handle_key(mut s, mouse(0, spans[0].0 + 3, 1))
+    assert s.tab == 0
+    // Traffic: scope rows 3-4, pane top row 5, first entry on row 6 (y = 7).
+    handle_key(mut s, mouse(0, 10, 9))
+    assert s.selected == 2
+    assert !s.focus_detail
+    handle_key(mut s, mouse(0, 100, 12))
+    assert s.focus_detail
+    assert s.selected == 2
+    handle_key(mut s, mouse(65, 100, 12))
+    assert s.detail_scroll == 3
+    handle_key(mut s, mouse(64, 100, 12))
+    assert s.detail_scroll == 0
+    handle_key(mut s, mouse(64, 10, 10))
+    assert s.selected == 1
+    handle_key(mut s, mouse(65, 10, 10))
+    assert s.selected == 2
+    // Outside the panes the wheel follows the focused pane (the inspector).
+    handle_key(mut s, mouse(65, 10, 2))
+    assert s.detail_scroll == 3
+    handle_key(mut s, mouse(0, 10, 7))
+    assert s.selected == 0
+    assert !s.focus_detail
+    // Heatmap: first click selects, a second click on the same item jumps.
+    press(mut s, "]")
+    handle_key(mut s, mouse(0, 20, 8))
+    assert s.tab == 1
+    assert s.heat_sel == 1
+    handle_key(mut s, mouse(0, 20, 8))
+    assert s.tab == 0
+    assert s.query == "SEC-002"
+    press(mut s, "0")
+    // Secrets: item 2 spans rows 10-11 (two lines per item).
+    handle_key(mut s, Key.F3)
+    handle_key(mut s, mouse(0, 30, 11))
+    assert s.vault_sel == 2
+    handle_key(mut s, mouse(65, 30, 11))
+    assert s.vault_sel == 3
+    handle_key(mut s, mouse(64, 30, 11))
+    assert s.vault_sel == 2
+    handle_key(mut s, mouse(0, 30, 12))
+    assert s.tab == 0
+    assert s.focus_detail
+    assert selected_entry(s) == 1
+    // Mouse input is ignored while help is open.
+    press(mut s, "?")
+    handle_key(mut s, mouse(0, spans[1].0 + 3, 1))
+    assert s.help
+    assert s.tab == 0
+}
+
+test "TUI Braille oscilloscope plots a connected risk curve in single-width cells" {
+    assert braille_char(0u8) == std.text.from_scalar(10240u32)
+    assert braille_char(255u8) == std.text.from_scalar(10495u32)
+    assert width_of(braille_char(71u8)) == 1
+    assert braille_bit(0, 0) == 1u8
+    assert braille_bit(0, 3) == 64u8
+    assert braille_bit(1, 0) == 8u8
+    assert braille_bit(1, 3) == 128u8
+    // Rising edge in one cell: bottom-left dot, then a full right column.
+    let edge = braille_wave([0u64, 7], 1, 2)
+    assert edge.len() == 2
+    assert edge[0] == 184u8
+    assert edge[1] == 248u8
+    // A flat clean line sits on the bottom dot row.
+    let flat = braille_wave([0u64, 0, 0], 4, 2)
+    for c in 0..4u64 {
+        assert flat[c] == 0u8
+        assert flat[4 + c] == 192u8
+    }
+    // A saturated line sits on the top dot row.
+    let top = braille_wave([7u64, 7], 3, 2)
+    for c in 0..3u64 {
+        assert top[c] == 9u8
+        assert top[3 + c] == 0u8
+    }
+    let none: Vec<u64> = []
+    let blank = braille_wave(none, 3, 2)
+    assert blank.len() == 6
+    for b in blank { assert b == 0u8 }
+    // Many entries squeezed into few columns keep their peaks.
+    let squeezed = braille_wave([0u64, 0, 0, 7, 0, 0, 0, 0, 0, 0], 2, 2)
+    assert (squeezed[0] & 9u8) != 0u8
+    let s = tui_state()?
+    assert entry_risk_level(s.entries[0]) == 7
+    assert entry_risk_level(s.entries[1]) == 6
+    assert entry_risk_level(s.entries[2]) == 4
+    for size in [(140u64, 36u64), (90u64, 26u64)] {
+        let rows = frame_rows(s, size.0, size.1)
+        assert std.text.contains(rows[3], "◈ RISK SCOPE")
+        let cells: u64 = 0
+        for r in [3u64, 4] {
+            assert width_of(rows[r]) == size.0
+            for c in std.text.chars(rows[r]) {
+                if c >= 10240u32 && c <= 10495u32 { cells = cells + 1 }
+            }
+        }
+        assert cells > size.0 / 2
+    }
+    // The sweep head moves while animations run and freezes when they stop.
+    s.intro_ticks = 0
+    let a0 = frame_rows(s, 140, 36)[3]
+    advance_tick(mut s)
+    advance_tick(mut s)
+    let a1 = frame_rows(s, 140, 36)[3]
+    assert a0 != a1
+    press(mut s, "a")
+    let f0 = render_frame(s, 140, 36)
+    advance_tick(mut s)
+    assert render_frame(s, 140, 36) == f0
+    // Short terminals drop the scope and give the rows back to the panes.
+    assert scope_rows(16) == 0
+    assert body_rows(36) == 28
+    assert body_rows(16) == 10
+}

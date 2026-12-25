@@ -1,0 +1,8 @@
+/v3in
+*.o
+*.bc
+*.ll
+.blood/
+target/
+*.bak
+.DS_Store

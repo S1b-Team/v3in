@@ -1,0 +1,100 @@
+namespace v3in
+
+priv fn leaky_har() -> str {
+    "{\"log\":{\"entries\":[{\"request\":{\"method\":\"GET\",\"url\":\"https://a.example/?api_key=QUERYSECRETXYZ\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"text/html\"}],\"content\":{\"text\":\"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"}}}]}}"
+}
+
+priv fn clean_har() -> str {
+    "{\"log\":{\"entries\":[{\"request\":{\"method\":\"GET\",\"url\":\"https://a.example/\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"text/html\"},{\"name\":\"Content-Security-Policy\",\"value\":\"default-src 'self'\"},{\"name\":\"Strict-Transport-Security\",\"value\":\"max-age=1\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"},{\"name\":\"Referrer-Policy\",\"value\":\"no-referrer\"}],\"content\":{\"text\":\"ok\"}}}]}}"
+}
+
+test "CLI parses the scan subcommand and its options" {
+    let cmd = cli.parse<Cmd>(["scan", "dump.har", "--json", "--min-severity", "high", "--max-mb", "8", "--format", "ndjson"])?
+    match cmd {
+        Cmd.Scan(s) => {
+            assert s.file == "dump.har"
+            assert s.json
+            assert s.min_severity == "high"
+            assert s.max_mb == 8
+            assert s.format == "ndjson"
+            assert !s.no_color
+        },
+        Cmd.Tui(_) => assert false,
+    }
+    let defaults = cli.parse<Cmd>(["scan", "dump.har"])?
+    match defaults {
+        Cmd.Scan(s) => {
+            assert !s.json
+            assert s.min_severity == "low"
+            assert s.max_mb == 64
+            assert s.format == "auto"
+        },
+        Cmd.Tui(_) => assert false,
+    }
+    let missing = try { cli.parse<Cmd>(["scan"])? } catch { cli.Usage { .. } => Cmd.Scan(ScanArgs { file: "", json: false, min_severity: "", max_mb: 0, format: "", no_color: false }) }
+    match missing {
+        Cmd.Scan(s) => assert s.file == "",
+        Cmd.Tui(_) => assert false,
+    }
+}
+
+test "scan reports findings with exit code 2 and never prints raw secrets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/leak.har", std.bytes.of_str(leaky_har()))?
+        let code = run_scan(Options { file: "/leak.har", json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false })
+        assert code == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "SEC-001")
+        assert std.text.contains(out, "SEC-002")
+        assert std.text.contains(out, "api_key=[redacted]")
+        assert !std.text.contains(out, "QUERYSECRETXYZ")
+        assert !std.text.contains(out, "QRSTUVWXYZ")
+        std.sys.Stdio.Capture.clear_stdout()
+        let code_json = run_scan(Options { file: "/leak.har", json: true, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false })
+        assert code_json == 2
+        let js = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(js, "\"entries_scanned\": 1")
+        assert std.text.contains(js, "\"findings\"")
+        assert !std.text.contains(js, "QUERYSECRETXYZ")
+        assert !std.text.contains(js, "QRSTUVWXYZ")
+    }
+}
+
+test "clean capture exits 0 and severity filter can hide low findings" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/clean.har", std.bytes.of_str(clean_har()))?
+        assert run_scan(Options { file: "/clean.har", json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "no findings")
+        std.sys.Fs.write("/low.ndjson", std.bytes.of_str("{\"method\":\"GET\",\"url\":\"http://a.example/\",\"status\":200,\"headers\":{\"Content-Type\":\"image/png\",\"X-Content-Type-Options\":\"nosniff\"}}\n"))?
+        assert run_scan(Options { file: "/low.ndjson", json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 2
+        assert run_scan(Options { file: "/low.ndjson", json: false, min_severity: Severity.Med, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 0
+    }
+}
+
+test "missing, oversized and malformed inputs exit 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_scan(Options { file: "/nope.har", json: false, min_severity: Severity.Low, max_bytes: 1024, format: Format.Auto, color: false }) == 1
+        std.sys.Fs.write("/big.har", std.bytes.of_str(clean_har()))?
+        assert run_scan(Options { file: "/big.har", json: false, min_severity: Severity.Low, max_bytes: 16, format: Format.Auto, color: false }) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert std.text.contains(err, "cannot read")
+        std.sys.Fs.write("/bad.har", std.bytes.of_str("{\"log\":{\"entries\":["))?
+        assert run_scan(Options { file: "/bad.har", json: true, min_severity: Severity.Low, max_bytes: 1024, format: Format.Har, color: false }) == 1
+    }
+}
+
+test "symlinks are rejected by the nofollow reader" {
+  provide { std.sys.SystemFs } {
+    let dir = std.test.TempDir.new_in("/tmp", "v3in")?
+    defer std.test.TempDir.close(move dir)?
+    let target = dir.join("real.har")?
+    let link = dir.join("link.har")?
+    std.sys.Fs.write(target, std.bytes.of_str(clean_har()))?
+    std.sys.Fs.symlink(target, link)?
+    provide { std.sys.Stdio.Capture } {
+        assert run_scan(Options { file: target.clone(), json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 0
+        assert run_scan(Options { file: link, json: false, min_severity: Severity.Low, max_bytes: 1024 * 1024, format: Format.Auto, color: false }) == 1
+    }
+  }
+}
