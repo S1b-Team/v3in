@@ -1,0 +1,226 @@
+namespace v3in.desktop
+
+priv const HAR: str = "{\"log\":{\"entries\":[{\"request\":{\"method\":\"GET\",\"url\":\"https://api.demo.internal/healthz\",\"headers\":[]},\"response\":{\"status\":200,\"headers\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"},{\"name\":\"Content-Security-Policy\",\"value\":\"default-src 'self'\"},{\"name\":\"Strict-Transport-Security\",\"value\":\"max-age=63072000\"},{\"name\":\"X-Content-Type-Options\",\"value\":\"nosniff\"},{\"name\":\"Referrer-Policy\",\"value\":\"no-referrer\"}],\"content\":{\"text\":\"{}\"}}},{\"request\":{\"method\":\"POST\",\"url\":\"https://ci.demo.internal/hook\",\"headers\":[{\"name\":\"X-Integration-Token\",\"value\":\"ghp_DEMOFAKE99887766554433221100AABBCCDD\"},{\"name\":\"Authorization\",\"value\":\"Bearer DEMO_BEARER_SECRET_123456\"}]},\"response\":{\"status\":201,\"headers\":[],\"content\":{\"text\":\"{\\\"password\\\":\\\"hunter2-DEMO-PASSWORD\\\",\\\"ok\\\":true}\"}}},{\"request\":{\"method\":\"GET\",\"url\":\"https://billing.demo.internal/export?access_token=DEMO_OAUTH_TOKEN_987654&api_key=DEMO_KEY_443322\",\"headers\":[{\"name\":\"Cookie\",\"value\":\"session_id=DEMO_SESSION_COOKIE_777\"}]},\"response\":{\"status\":500,\"headers\":[{\"name\":\"Set-Cookie\",\"value\":\"session_id=DEMO_SET_COOKIE_VALUE_888; SameSite=None\"},{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"},{\"name\":\"Access-Control-Allow-Credentials\",\"value\":\"true\"}],\"content\":{\"text\":\"{\\\"debug_key\\\":\\\"AKIAIOSFODNN7DEMOKEY\\\",\\\"jwt\\\":\\\"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQyIn0.DEMO_SIG_9876543210abcdef\\\"}\"}}}]}}"
+
+priv fn raw_secrets() -> Vec<str> {
+    [
+        "ghp_DEMOFAKE99887766554433221100AABBCCDD",
+        "DEMO_BEARER_SECRET_123456",
+        "hunter2-DEMO-PASSWORD",
+        "DEMO_OAUTH_TOKEN_987654",
+        "DEMO_KEY_443322",
+        "DEMO_SESSION_COOKIE_777",
+        "DEMO_SET_COOKIE_VALUE_888",
+        "AKIAIOSFODNN7DEMOKEY",
+        "DEMO_SIG_9876543210abcdef",
+        "eyJzdWIiOiJ1c2VyXzQyIn0",
+    ]
+}
+
+priv fn deck() -> Deck {
+    let entries = try { v3in.parse_capture(HAR, v3in.Format.Auto)? } catch { v3in.ScanError { .. } => [] }
+    build_deck("demo.har", "har", entries)
+}
+
+priv fn test_on(mut d: Deck, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = apply(mut d, msg)
+    move cmds
+}
+
+/// Every string the three views can render for this deck, built with the same helpers the views use.
+priv fn rendered_strings(d: Deck) -> Vec<str> {
+    let out: Vec<str> = [d.core.file.clone()]
+    for i in 0..d.core.entries.len() {
+        let e = d.core.entries[i]
+        out.push(e.url.clone())
+        out.push(short_url(e.url))
+        out.push(d.rows[i].host.clone())
+        for line in chunks(d.rows[i].body, 56) { out.push(line.clone()) }
+        for h in e.request_headers { out.push(header_line(h)) }
+        for h in e.response_headers { out.push(header_line(h)) }
+        for f in e.findings {
+            out.push(f.message.clone())
+            out.push(f.evidence.clone())
+            out.push(seal(f.evidence))
+            out.push(f.url.clone())
+        }
+    }
+    for h in d.hosts { out.push(h.host.clone()) }
+    for it in d.vault {
+        out.push(seal(it.finding.evidence))
+        out.push(it.finding.message.clone())
+        out.push(v3in.host_of(it.finding.url))
+    }
+    out
+}
+
+test "the deck loads the capture with counts, hosts and the hottest request selected" {
+    let d = deck()
+    assert d.core.entries.len() == 3
+    assert d.rows.len() == 3
+    assert d.clean == 1
+    assert d.counts.high > 0
+    assert d.hosts.len() == 3
+    assert d.vault.len() > 0
+    assert d.selected == 2
+    assert d.rows[2].top == 3
+    assert d.rows[0].top == 0
+    assert d.screen == Screen.Traffic
+}
+
+test "mandatory redaction: no raw secret reaches any rendered string" {
+    let d = deck()
+    let all = rendered_strings(d)
+    assert all.len() > 20
+    for s in all {
+        for secret in raw_secrets() {
+            assert !std.text.contains(s, secret)
+        }
+    }
+}
+
+test "sealed previews never show a redaction marker or the hidden value" {
+    assert seal("ghp_DE...[redacted]") == "ghp_DE${SEAL}"
+    assert seal("access_token=[redacted]") == "access_token=${SEAL}"
+    assert seal("") == "[sealed]"
+    assert !std.text.contains(seal("set-cookie: a=[redacted]; x=[redacted]"), "[redacted]")
+}
+
+test "sensitive JSON values are masked in body excerpts" {
+    let b = redact_body("{\"password\": \"p4ss-DEMO-VALUE\", \"user\": \"ana\"}")
+    assert !std.text.contains(b, "p4ss-DEMO-VALUE")
+    assert std.text.contains(b, "ana")
+    assert std.text.contains(b, "[redacted]")
+}
+
+test "severity pills filter requests and keep the selection visible" {
+    let d = deck()
+    assert visible(d).len() == 3
+    let _ = apply(mut d, Msg.SetSev(1))
+    assert d.sev == SevFilter.High
+    let v = visible(d)
+    assert v.len() >= 1
+    for i in v { assert d.rows[i].top == 3 }
+    assert row_visible(d, d.selected)
+    let _ = apply(mut d, Msg.SetSev(3))
+    for i in visible(d) { assert !(row_visible(d, i) == false) }
+    let _ = apply(mut d, Msg.SetSev(0))
+    assert visible(d).len() == 3
+}
+
+test "rule and host drill-downs jump to traffic and clear filters" {
+    let d = deck()
+    d.screen = Screen.Heatmap
+    let ix: u64 = 0
+    for k in 0..d.rules.len() {
+        if d.rules[k].id == "SEC-002" { ix = k }
+    }
+    let _ = apply(mut d, Msg.FilterRule(ix))
+    assert d.screen == Screen.Traffic
+    assert d.rule == "SEC-002"
+    let v = visible(d)
+    assert v.len() >= 1
+    for i in v {
+        let hit = false
+        for f in d.core.entries[i].findings { if f.id == "SEC-002" { hit = true } }
+        assert hit
+    }
+    d.screen = Screen.Heatmap
+    let _ = apply(mut d, Msg.FilterHost(0))
+    assert d.screen == Screen.Traffic
+    assert d.rule == ""
+    for i in visible(d) { assert d.rows[i].host == d.hosts[0].host }
+    let _ = apply(mut d, Msg.ClearFilters)
+    assert d.host == ""
+    assert visible(d).len() == 3
+}
+
+test "risk sort orders riskiest first and keeps capture order for ties" {
+    let d = deck()
+    assert visible(d) == [0u64, 1u64, 2u64]
+    let _ = apply(mut d, Msg.ToggleSort)
+    assert d.sort_risk
+    let v = visible(d)
+    assert v.len() == 3
+    assert d.rows[v[0]].risk >= d.rows[v[1]].risk
+    assert d.rows[v[1]].risk >= d.rows[v[2]].risk
+    assert v[2] == 0
+}
+
+test "views cycle forward and back, and inspecting a vault item opens traffic" {
+    let d = deck()
+    let _ = apply(mut d, Msg.NextView)
+    assert d.screen == Screen.Heatmap
+    let _ = apply(mut d, Msg.NextView)
+    assert d.screen == Screen.Secrets
+    let _ = apply(mut d, Msg.NextView)
+    assert d.screen == Screen.Traffic
+    let _ = apply(mut d, Msg.PrevView)
+    assert d.screen == Screen.Secrets
+    let _ = apply(mut d, Msg.SetView(1))
+    assert d.screen == Screen.Heatmap
+    let _ = apply(mut d, Msg.Inspect(1))
+    assert d.screen == Screen.Traffic
+    assert d.selected == 1
+}
+
+test "selection steps through visible rows and stops at the ends" {
+    let d = deck()
+    d.selected = 0
+    let _ = apply(mut d, Msg.SelPrev)
+    assert d.selected == 0
+    let _ = apply(mut d, Msg.SelNext)
+    assert d.selected == 1
+    let _ = apply(mut d, Msg.SelNext)
+    let _ = apply(mut d, Msg.SelNext)
+    assert d.selected == 2
+    let _ = apply(mut d, Msg.Select(0))
+    assert d.selected == 0
+    let _ = apply(mut d, Msg.Select(99))
+    assert d.selected == 0
+}
+
+test "a locked view ignores every message except quit" {
+    let d = deck()
+    d.lock = true
+    d.screen = Screen.Secrets
+    assert !apply(mut d, Msg.NextView)
+    assert !apply(mut d, Msg.SetSev(1))
+    assert !apply(mut d, Msg.SelNext)
+    assert d.screen == Screen.Secrets
+    assert d.sev == SevFilter.All
+    assert apply(mut d, Msg.Quit)
+}
+
+test "text helpers wrap and shorten without losing characters" {
+    assert chunks("abcdefgh", 3) == ["abc", "def", "gh"]
+    assert chunks("", 4) == [""]
+    assert wrap_words("one two three", 7) == ["one two", "three"]
+    assert short_url("https://a.example/x?y=1") == "a.example/x?y=1"
+    assert entry_no(7) == "07"
+    assert entry_no(12) == "12"
+    assert replace_all("a-b-c", "-", "+") == "a+b+c"
+}
+
+test "keyboard shortcuts drive the real view tree headlessly" {
+    let d = deck()
+    let w = ui.Scene.open<Msg>(4096, 1440.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(d, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut d, .Key { key: ui.KeyIn.Char { ch: 50u32 } }, draw, test_on)
+    assert d.screen == Screen.Heatmap
+    let _ = w.step_with(d, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut d, .Key { key: ui.KeyIn.Char { ch: 51u32 } }, draw, test_on)
+    assert d.screen == Screen.Secrets
+    let _ = w.step_with(d, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut d, .Key { key: ui.KeyIn.Tab }, draw, test_on)
+    assert d.screen == Screen.Traffic
+    let _ = w.step_with(d, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut d, .Key { key: ui.KeyIn.Char { ch: 115u32 } }, draw, test_on)
+    assert d.sort_risk
+    w.input_with(mut d, .Key { key: ui.KeyIn.Char { ch: 106u32 } }, draw, test_on)
+    assert d.selected == 1
+    w.input_with(mut d, .Key { key: ui.KeyIn.Char { ch: 107u32 } }, draw, test_on)
+    assert d.selected == 2
+}

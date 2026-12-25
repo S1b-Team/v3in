@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+# Clang wrapper for Blood 0.0.23 desktop builds on Linux.
+#
+# Blood passes -fno-gnu-inline-asm when compiling the native sources of pkg/ui,
+# and Clang 19 rejects that flag while compiling linux/shell_linux.c, so the
+# wrapper drops it. When wgpu-native v29 lives outside the system search paths,
+# set WGPU_NATIVE_DIR to the directory that contains include/webgpu and lib.
+import os
+import sys
+
+args = [a for a in sys.argv[1:] if a != "-fno-gnu-inline-asm"]
+prefix = os.environ.get("WGPU_NATIVE_DIR", "")
+extra = []
+if prefix:
+    extra = [
+        "-DUI_LINUX_HAS_WGPU=1",
+        "-I" + os.path.join(prefix, "include"),
+        "-L" + os.path.join(prefix, "lib"),
+        "-Wl,-rpath," + os.path.join(prefix, "lib"),
+    ]
+elif os.path.exists("/usr/local/include/webgpu/webgpu.h"):
+    extra = ["-DUI_LINUX_HAS_WGPU=1"]
+cc = os.environ.get("CC", "clang")
+os.execvp(cc, [cc, *extra, *args])

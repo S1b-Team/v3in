@@ -1,0 +1,11 @@
+Package {
+    name: "v3in.desktop"
+    version: "0.2.0"
+    entry: "v3in.desktop.main"
+    deps: [
+        Dep { name: "v3in", source: .Path { path: ".." } },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "motion", source: .Blood },
+    ]
+}

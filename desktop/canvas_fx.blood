@@ -1,0 +1,215 @@
+namespace v3in.desktop
+
+pub const TAU: f32 = 6.2831855
+pub const TOP: f32 = -1.5707964
+pub const SEC_NS: u64 = 1000000000u64
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn ink(color: u32, width: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: col(color) } }
+
+priv fn glow(color: u32, width: f32, alpha: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: cola(color, alpha) } }
+
+priv fn circle(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(center, r, 0.0, TAU, st)
+}
+
+/// The header emblem: counter-rotating neon rings around a breathing core.
+pub fn paint_emblem(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let m = pt(w * 0.5, h * 0.5)
+    let r = (if w < h { w } else { h }) * 0.5 - 3.0
+    circle(mut c, m, r, ui.canvas.StrokeStyle { width: 1.5, ink: cola(CYAN, 0.85), dash_period: 7.0, dash_duty: 0.55, drift: .Spin { rad_per_s: 0.7 } })
+    c.arc(m, r - 7.0, 0.0, TAU * 0.72, ui.canvas.StrokeStyle { width: 9.0, ink: cola(PURPLE, 0.18), drift: .Spin { rad_per_s: -1.3 } })
+    c.arc(m, r - 7.0, 0.0, TAU * 0.72, ui.canvas.StrokeStyle { width: 3.0, ink: col(PURPLE), drift: .Spin { rad_per_s: -1.3 } })
+    c.arc(m, r - 15.0, 1.0, 1.0 + TAU * 0.4, ui.canvas.StrokeStyle { width: 2.5, ink: col(CYAN), drift: .Spin { rad_per_s: 2.2 } })
+    c.arc(m, r - 15.0, 4.1, 4.1 + TAU * 0.25, ui.canvas.StrokeStyle { width: 2.5, ink: col(PINK), drift: .Spin { rad_per_s: 2.2 } })
+    circle(mut c, m, 5.0, ui.canvas.StrokeStyle { width: 10.0, ink: cola(PINK, 0.35), drift: .Breathe { period_ns: 1600000000u64, low: 0.2 } })
+    circle(mut c, m, 2.5, ui.canvas.StrokeStyle { width: 4.0, ink: col(PINK) })
+}
+
+/// Bucketed risk samples (at most 60) so any capture fits the triangle and stroke budgets.
+pub fn scope_samples(d: Deck) -> Vec<(u64, u64)> {
+    let n = d.rows.len()
+    let out: Vec<(u64, u64)> = []
+    if n == 0 { return out }
+    let buckets: u64 = if n > 60 { 60 } else { n }
+    for b in 0..buckets {
+        let lo = b * n / buckets
+        let hi = (b + 1) * n / buckets
+        let risk: u64 = 0
+        let top: u64 = 0
+        for i in lo..hi {
+            if d.rows[i].risk > risk { risk = d.rows[i].risk }
+            if d.rows[i].top > top { top = d.rows[i].top }
+        }
+        out.push((risk, top))
+    }
+    out
+}
+
+priv fn bucket_of(d: Deck, i: u64) -> u64 {
+    let n = d.rows.len()
+    if n <= 60 { return i }
+    i * 60 / n
+}
+
+priv fn bez(a: f32, b: f32, cc: f32, e: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    a * u * u * u + 3.0 * b * u * u * t + 3.0 * cc * u * t * t + e * t * t * t
+}
+
+/// The risk oscilloscope: one smoothed neon trace across the capture, a Gouraud-shaded energy
+/// field under it, severity beacons, the selection cursor and a scan pulse.
+pub fn paint_scope(mut c: ui.canvas.Ctx, d: Deck) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let left: f32 = 10.0
+    let right: f32 = w - 10.0
+    let top: f32 = 12.0
+    let base: f32 = h - 14.0
+    for k in 0..5u64 {
+        let y = top + (base - top) * k.to_f32() / 4.0
+        c.line(pt(0.0, y), pt(w, y), ui.canvas.StrokeStyle { width: 1.0, ink: cola(HAIRLINE, 0.9), dash_period: 6.0, dash_duty: 0.45 })
+    }
+    c.line(pt(0.0, base), pt(w, base), ui.canvas.StrokeStyle { width: 1.0, ink: cola(PURPLE, 0.45) })
+    let samples = scope_samples(d)
+    let n = samples.len()
+    if n == 0 { return }
+    let max_risk = if d.max_risk == 0 { 1 } else { d.max_risk }
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for i in 0..n {
+        let x = if n == 1 { (left + right) * 0.5 } else { left + (right - left) * i.to_f32() / (n - 1).to_f32() }
+        // Square-root scale keeps quieter requests readable next to a hot spike.
+        let y = base - (base - top) * std.f32.sqrt(samples[i].0.to_f32() / max_risk.to_f32())
+        xs.push(x)
+        ys.push(y)
+    }
+    // Energy field: each segment is subdivided along its cubic so the fill hugs the trace.
+    let sub: u64 = if n <= 1 { 1 } else { std.num.min<u64>(4, 60 / (n - 1)) }
+    let sub_n = if sub == 0 { 1 } else { sub }
+    let floor_ink = cola(BG, 0.0)
+    for i in 0..(if n > 0 { n - 1 } else { 0 }) {
+        let x0 = xs[i]
+        let x1 = xs[i + 1]
+        let xm = (x0 + x1) * 0.5
+        let ca = rank_color(samples[i].1)
+        let cb = rank_color(samples[i + 1].1)
+        for s in 0..sub_n {
+            let t0 = s.to_f32() / sub_n.to_f32()
+            let t1 = (s + 1).to_f32() / sub_n.to_f32()
+            let ax = bez(x0, xm, xm, x1, t0)
+            let ay = bez(ys[i], ys[i], ys[i + 1], ys[i + 1], t0)
+            let bx = bez(x0, xm, xm, x1, t1)
+            let by = bez(ys[i], ys[i], ys[i + 1], ys[i + 1], t1)
+            let ia = ui.Color.mix_srgb(cola(ca, 0.55), cola(cb, 0.55), t0)
+            let ib = ui.Color.mix_srgb(cola(ca, 0.55), cola(cb, 0.55), t1)
+            c.tri(pt(ax, base), pt(ax, ay), pt(bx, by), floor_ink, ia, ib, 0u32)
+            c.tri(pt(ax, base), pt(bx, by), pt(bx, base), floor_ink, ib, floor_ink, 0u32)
+        }
+    }
+    // Neon trace: a wide soft halo under a bright core, one smooth cubic per segment.
+    for i in 0..(if n > 0 { n - 1 } else { 0 }) {
+        let xm = (xs[i] + xs[i + 1]) * 0.5
+        let hot = if samples[i].1 > samples[i + 1].1 { samples[i].1 } else { samples[i + 1].1 }
+        let color = if hot >= 3 { PINK } else if hot == 2 { AMBER } else { CYAN }
+        c.cubic_bezier(pt(xs[i], ys[i]), pt(xm, ys[i]), pt(xm, ys[i + 1]), pt(xs[i + 1], ys[i + 1]), glow(color, 9.0, 0.16))
+        c.cubic_bezier(pt(xs[i], ys[i]), pt(xm, ys[i]), pt(xm, ys[i + 1]), pt(xs[i + 1], ys[i + 1]), ink(color, 2.2))
+    }
+    // Severity beacons.
+    for i in 0..n {
+        let color = rank_color(samples[i].1)
+        if samples[i].1 >= 3 {
+            circle(mut c, pt(xs[i], ys[i]), 6.0, ui.canvas.StrokeStyle { width: 6.0, ink: cola(color, 0.35), drift: .Breathe { period_ns: 1400000000u64, low: 0.15 } })
+        }
+        circle(mut c, pt(xs[i], ys[i]), 2.6, ink(color, 3.0))
+    }
+    // Selection cursor.
+    let sb = bucket_of(d, d.selected)
+    if sb < n {
+        let sx = xs[sb]
+        c.line(pt(sx, 2.0), pt(sx, base), ui.canvas.StrokeStyle { width: 1.5, ink: cola(CYAN, 0.9), dash_period: 5.0, dash_duty: 0.6 })
+        c.arc(pt(sx, ys[sb]), 10.0, 0.0, TAU * 0.7, ui.canvas.StrokeStyle { width: 2.0, ink: col(CYAN), drift: .Spin { rad_per_s: 3.0 } })
+    }
+    // Scan pulse sweeping the baseline.
+    c.line(pt(0.0, base), pt(w, base), ui.canvas.StrokeStyle { width: 3.0, ink: col(CYAN), s0: 0.0, s1: 0.12, tail_feather_px: 60.0, drift: .Slide { period_ns: 2600000000u64 } })
+}
+
+/// The severity spectrum: one stacked neon bar, HIGH to LOW, with a travelling highlight.
+pub fn paint_spectrum(mut c: ui.canvas.Ctx, high: u64, med: u64, low: u64) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let total = high + med + low
+    let y0: f32 = 4.0
+    let y1: f32 = h - 4.0
+    if total == 0 {
+        c.line(pt(0.0, h * 0.5), pt(w, h * 0.5), ink(GREEN, 3.0))
+        return
+    }
+    let parts = [(high, PINK), (med, AMBER), (low, LOWC)]
+    let x: f32 = 0.0
+    for p in parts {
+        if p.0 > 0 {
+            let seg = w * p.0.to_f32() / total.to_f32()
+            let a = x + 1.0
+            let b = x + seg - 1.0
+            c.tri(pt(a, y0), pt(b, y0), pt(b, y1), col(p.1), tint(p.1, 0.55), tint(p.1, 0.35), 0u32)
+            c.tri(pt(a, y0), pt(b, y1), pt(a, y1), col(p.1), tint(p.1, 0.35), tint(p.1, 0.6), 0u32)
+            c.line(pt(a, y0), pt(b, y0), glow(p.1, 6.0, 0.25))
+            c.line(pt(a, y0), pt(b, y0), ink(TEXT, 1.0))
+            x = x + seg
+        }
+    }
+    c.line(pt(0.0, y1 + 2.0), pt(w, y1 + 2.0), ui.canvas.StrokeStyle { width: 2.0, ink: col(TEXT), s0: 0.0, s1: 0.1, tail_feather_px: 80.0, drift: .Slide { period_ns: 3200000000u64 } })
+}
+
+/// A host risk gauge: a hairline track, a glowing level arc and a slow orbit tick.
+pub fn paint_gauge(mut c: ui.canvas.Ctx, level: f32, color: u32) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let m = pt(w * 0.5, h * 0.5)
+    let r = (if w < h { w } else { h }) * 0.5 - 8.0
+    circle(mut c, m, r, ink(HAIRLINE, 5.0))
+    let lv = if level < 0.04 { 0.04 } else if level > 1.0 { 1.0 } else { level }
+    c.ring(m, r, TOP, TOP + TAU, lv, glow(color, 12.0, 0.2))
+    c.ring(m, r, TOP, TOP + TAU, lv, ink(color, 5.0))
+    c.arc(m, r + 6.0, 0.0, 0.9, ui.canvas.StrokeStyle { width: 1.5, ink: cola(color, 0.8), drift: .Spin { rad_per_s: 0.9 } })
+}
+
+/// A rule family beacon: a ring that breathes when the rule fired and rests dim when it did not.
+pub fn paint_family(mut c: ui.canvas.Ctx, color: u32, hits: u64) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let m = pt(w * 0.5, h * 0.5)
+    if hits == 0 {
+        circle(mut c, m, 6.0, ink(HAIRLINE, 2.0))
+        return
+    }
+    circle(mut c, m, 7.0, ui.canvas.StrokeStyle { width: 6.0, ink: cola(color, 0.3), drift: .Breathe { period_ns: 1800000000u64, low: 0.2 } })
+    circle(mut c, m, 6.0, ink(color, 2.0))
+    circle(mut c, m, 2.0, ink(color, 3.0))
+}
+
+/// The vault seal: a neon padlock inside a rotating containment ring.
+pub fn paint_lock(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let m = pt(w * 0.5, h * 0.5)
+    let r = (if w < h { w } else { h }) * 0.5 - 3.0
+    circle(mut c, m, r, ui.canvas.StrokeStyle { width: 1.5, ink: cola(PINK, 0.9), dash_period: 9.0, dash_duty: 0.5, drift: .Spin { rad_per_s: 0.5 } })
+    circle(mut c, m, r - 6.0, ui.canvas.StrokeStyle { width: 8.0, ink: cola(PURPLE, 0.16), drift: .Breathe { period_ns: 2200000000u64, low: 0.3 } })
+    let bw = r * 0.95
+    let bh = r * 0.7
+    let bx = m.x - bw * 0.5
+    let by = m.y - bh * 0.15
+    // Shackle.
+    c.arc(pt(m.x, by), bw * 0.3, 3.1415927, TAU, ink(PINK, 3.5))
+    // Body: a gradient slab from hot pink to purple.
+    c.tri(pt(bx, by), pt(bx + bw, by), pt(bx + bw, by + bh), col(PINK), col(PURPLE), col(PURPLE), 0u32)
+    c.tri(pt(bx, by), pt(bx + bw, by + bh), pt(bx, by + bh), col(PINK), col(PURPLE), tint(PINK, 0.6), 0u32)
+    c.line(pt(bx, by), pt(bx + bw, by), ink(TEXT, 1.0))
+    circle(mut c, pt(m.x, by + bh * 0.42), 2.2, ink(BG, 3.0))
+    c.line(pt(m.x, by + bh * 0.48), pt(m.x, by + bh * 0.75), ink(BG, 2.5))
+}

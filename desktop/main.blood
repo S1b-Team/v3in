@@ -1,0 +1,79 @@
+namespace v3in.desktop
+
+pub const DEFAULT_CAPTURE: str = "../examples/showcase.har"
+pub const MAX_BYTES: u64 = 67108864
+
+/// Parsed command line for the desktop front end.
+pub struct Args {
+    pub file: str,
+    pub screen: Screen,
+    pub lock: bool,
+    pub help: bool,
+    pub error: str,
+}
+
+/// Reads the arguments after the program name: `[capture] [--view traffic|heatmap|secrets] [--lock-view]`. Host flags such as
+/// `--headless-render <png>` and `--frames N` are skipped with their values.
+pub fn parse_args(args: Vec<str>) -> Args {
+    let out = Args { file: DEFAULT_CAPTURE, screen: Screen.Traffic, lock: false, help: false, error: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--view" {
+            if i + 1 < args.len() {
+                if parse_screen(args[i + 1]) is .Some(s) { out.screen = s } else { out.error = "--view must be traffic, heatmap or secrets" }
+                i = i + 1
+            } else {
+                out.error = "--view needs a value"
+            }
+        } else if a == "--lock-view" {
+            out.lock = true
+        } else if a == "-h" || a == "--help" {
+            out.help = true
+        } else if a == "--headless-render" || a == "--frames" {
+            i = i + 1
+        } else if std.text.starts_with(a, "--") {
+            // Other host flags (for example --headless-daemon) take no value.
+        } else {
+            out.file = a.clone()
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub const USAGE: str = "usage: v3in-desktop [capture.har|capture.ndjson] [--view traffic|heatmap|secrets] [--lock-view]\n"
+
+fn on(mut d: Deck, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if apply(mut d, msg) { cmds.quit() }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = parse_args(std.os.args())
+    if args.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0
+    }
+    if args.error.len() > 0 {
+        std.sys.Stdio.eprintln("v3in-desktop: ${args.error}")
+        std.sys.Stdio.eprintln(USAGE)
+        return 1
+    }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(args.file, MAX_BYTES)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("v3in-desktop: cannot read $path ($kind); captures must be regular files, not symlinks, at most 64 MiB")
+            return 1
+        },
+    }
+    let entries = try { v3in.parse_capture(data.view_of(), v3in.Format.Auto)? } catch {
+        v3in.ScanError { message } => {
+            std.sys.Stdio.eprintln("v3in-desktop: ${args.file}: $message")
+            return 1
+        },
+    }
+    let fmt = v3in.detect_format(data.view_of()) ?? v3in.Format.Ndjson
+    let deck = build_deck(args.file, v3in.format_label(fmt), entries)
+    deck.screen = args.screen
+    deck.lock = args.lock
+    provide { ui.WindowHost } { ui.app.run("v3in // Vulkan Cyberdeck", 1440.0, 900.0, move deck, draw, on) }
+}

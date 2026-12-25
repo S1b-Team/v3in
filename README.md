@@ -52,7 +52,7 @@ Offline scanner for HAR and NDJSON HTTP captures, with an interactive S1B Neon t
 You need Blood 0.0.23, plus `clang` and `lld`.
 
 ```sh
-git clone https://github.com/ind4skylivey/v3in.git
+git clone https://github.com/S1b-Team/v3in.git
 cd v3in
 blood build --release
 ```
@@ -107,6 +107,16 @@ This produces `./v3in`.
 | `?` | Toggle help |
 | `q`, `Ctrl-c` | Quit |
 
+## Desktop UI (Vulkan)
+
+An optional native GPU desktop frontend lives in [`desktop/`](desktop/README.md). It shares the same offline scanning engine through the Blood workspace (`workspace.blood`) and adds a Vulkan-rendered risk oscilloscope, host risk ring gauges, and a sealed secrets vault using `pkg/ui` and `pkg/motion`.
+
+![Vulkan desktop Traffic view](docs/screenshots/gui-traffic.png)
+
+![Vulkan desktop Heatmap view](docs/screenshots/gui-heatmap.png)
+
+![Vulkan desktop Secrets vault](docs/screenshots/gui-secrets.png)
+
 ## Development
 
 ```sh
@@ -122,4 +132,4 @@ See [SECURITY.md](SECURITY.md) for the offline design and how to report a vulner
 
 ## License
 
-All Rights Reserved — see [LICENSE](LICENSE). © 2026 ind4skylivey.
+All Rights Reserved — see [LICENSE](LICENSE). © 2026 S1b-Team.

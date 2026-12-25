@@ -1,0 +1,168 @@
+namespace v3in.desktop
+
+// S1B Neon palette.
+pub const BG: u32 = 0x0d0a12u32
+pub const SURFACE: u32 = 0x141020u32
+pub const RAISED: u32 = 0x1c162du32
+pub const HAIRLINE: u32 = 0x2a2142u32
+pub const CYAN: u32 = 0x00d4ffu32
+pub const PURPLE: u32 = 0xd04dffu32
+pub const PINK: u32 = 0xff2d78u32
+pub const AMBER: u32 = 0xffb84du32
+pub const GREEN: u32 = 0x00ff41u32
+pub const TEXT: u32 = 0xeef2ffu32
+pub const MUTED: u32 = 0x9aa0b8u32
+pub const LOWC: u32 = 0x7cc7e8u32
+
+pub fn col(x: u32) -> ui.Color { ui.Color.from_rgb(x, 1.0) }
+pub fn cola(x: u32, a: f32) -> ui.Color { ui.Color.from_rgb(x, a) }
+
+/// `fg` laid over the deep background at `t`: opaque tints for badges and glows.
+pub fn tint(fg: u32, t: f32) -> ui.Color { ui.Color.mix_srgb(col(BG), col(fg), t) }
+pub fn tint_on(bg: u32, fg: u32, t: f32) -> ui.Color { ui.Color.mix_srgb(col(bg), col(fg), t) }
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face, explicit_face: true } }
+pub fn mono(size: f32) -> ui.Font { ui.Font { size_pt: size, face: ui.FACE_MONO, explicit_face: true } }
+
+pub fn text_style(color: u32, size: f32, face: u8) -> ui.Style { ui.Style { color: .Some(col(color)), font: font(size, face) } }
+pub fn mono_style(color: u32, size: f32) -> ui.Style { ui.Style { color: .Some(col(color)), font: mono(size) } }
+pub fn caps_style(color: u32, size: f32) -> ui.Style {
+    ui.Style { color: .Some(col(color)), font: ui.Font { size_pt: size, face: ui.FACE_BOLD, explicit_face: true } }
+}
+
+/// Elevated glass card with a hairline border and a soft drop shadow.
+pub fn card_style() -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.all(14.0),
+        radius: 14.0,
+        border_w: 1.0,
+        border: .Some(col(HAIRLINE)),
+        gradient: .Some(ui.Gradient { from: col(RAISED), to: col(SURFACE), vertical: true }),
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.55,
+    }
+}
+
+/// A capsule badge in `fg`, filled with its own tint and edged by it.
+pub fn badge_style(fg: u32, strength: f32) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(9.0, 3.0),
+        corners: .Capsule,
+        bg: .Some(tint(fg, strength)),
+        border_w: 1.0,
+        border: .Some(tint(fg, 0.75)),
+        color: .Some(col(fg)),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_BOLD, explicit_face: true },
+    }
+}
+
+/// A glowing severity pill: strong neon edge, tinted fill and a coloured shadow halo.
+pub fn glow_pill_style(fg: u32) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(10.0, 3.0),
+        corners: .Capsule,
+        gradient: .Some(ui.Gradient { from: tint(fg, 0.34), to: tint(fg, 0.16) }),
+        border_w: 1.0,
+        border: .Some(col(fg)),
+        color: .Some(col(TEXT)),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_BOLD, explicit_face: true },
+        shadow_blur: 14.0,
+        shadow_alpha: 0.6,
+    }
+}
+
+/// An interactive pill (filters, sort, tabs). Active pills light up with the neon gradient.
+pub fn toggle_style(fg: u32, active: bool) -> ui.Style {
+    if active {
+        ui.Style {
+            pad: ui.Insets.xy(14.0, 6.0),
+            corners: .Capsule,
+            gradient: .Some(ui.Gradient { from: tint(fg, 0.55), to: tint(PURPLE, 0.35) }),
+            border_w: 1.0,
+            border: .Some(col(fg)),
+            color: .Some(col(TEXT)),
+            font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+            shadow_blur: 16.0,
+            shadow_alpha: 0.55,
+            animate: true,
+        }
+    } else {
+        ui.Style {
+            pad: ui.Insets.xy(14.0, 6.0),
+            corners: .Capsule,
+            bg: .Some(col(SURFACE)),
+            hover_bg: .Some(tint_on(SURFACE, fg, 0.14)),
+            pressed_bg: .Some(tint_on(SURFACE, fg, 0.26)),
+            border_w: 1.0,
+            border: .Some(col(HAIRLINE)),
+            hover_border: .Some(tint(fg, 0.7)),
+            color: .Some(col(MUTED)),
+            hover_color: .Some(col(TEXT)),
+            font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+            animate: true,
+        }
+    }
+}
+
+/// A clickable list row. The selected row gets a cyan edge and a lifted surface.
+pub fn row_style(selected: bool) -> ui.Style {
+    if selected {
+        ui.Style {
+            pad: ui.Insets.xy(12.0, 6.0),
+            radius: 10.0,
+            gradient: .Some(ui.Gradient { from: tint_on(RAISED, CYAN, 0.16), to: tint_on(RAISED, PURPLE, 0.10) }),
+            border_w: 1.0,
+            border: .Some(col(CYAN)),
+            shadow_blur: 18.0,
+            shadow_alpha: 0.5,
+            animate: true,
+        }
+    } else {
+        ui.Style {
+            pad: ui.Insets.xy(12.0, 6.0),
+            radius: 10.0,
+            bg: .Some(col(SURFACE)),
+            hover_bg: .Some(tint_on(SURFACE, CYAN, 0.08)),
+            pressed_bg: .Some(tint_on(SURFACE, CYAN, 0.16)),
+            border_w: 1.0,
+            border: .Some(col(HAIRLINE)),
+            hover_border: .Some(tint(CYAN, 0.5)),
+            animate: true,
+        }
+    }
+}
+
+/// Neon colour for a top-severity rank (0 clean, 1 low, 2 med, 3 high).
+pub fn rank_color(rank: u64) -> u32 {
+    if rank >= 3 { PINK } else if rank == 2 { AMBER } else if rank == 1 { LOWC } else { GREEN }
+}
+
+pub fn rank_label(rank: u64) -> str {
+    if rank >= 3 { "HIGH" } else if rank == 2 { "MED" } else if rank == 1 { "LOW" } else { "CLEAN" }
+}
+
+pub fn severity_color(s: v3in.Severity) -> u32 { rank_color(s.rank().to_u64() + 1) }
+
+pub fn method_color(m: str) -> u32 {
+    let u = std.text.ascii_lower_str(m)
+    if u == "get" { CYAN }
+    else if u == "post" { GREEN }
+    else if u == "put" { AMBER }
+    else if u == "patch" { PURPLE }
+    else if u == "delete" { PINK }
+    else { MUTED }
+}
+
+pub fn status_color(code: i64) -> u32 {
+    if code >= 500 { PINK } else if code >= 400 { AMBER } else if code >= 300 { CYAN } else if code >= 200 { GREEN } else { MUTED }
+}
+
+/// Neon colour for a rule family (SEC, CORS, CKY, HDR, INF).
+pub fn family_color(id: str) -> u32 {
+    if std.text.starts_with(id, "SEC-") { PINK }
+    else if std.text.starts_with(id, "CORS-") { PURPLE }
+    else if std.text.starts_with(id, "CKY-") { AMBER }
+    else if std.text.starts_with(id, "HDR-") { CYAN }
+    else { GREEN }
+}

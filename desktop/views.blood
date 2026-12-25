@@ -1,0 +1,609 @@
+namespace v3in.desktop
+
+pub const INSPECTOR_W: f32 = 460.0
+pub const HOSTS_W: f32 = 540.0
+pub const TAB_W: f32 = 150.0
+pub const TAB_GAP: f32 = 8.0
+pub const PAD: f32 = 20.0
+pub const GAP: f32 = 14.0
+
+// ---------------------------------------------------------------- text helpers
+
+/// Splits `text` into lines of at most `width` characters, breaking anywhere (URLs, tokens).
+pub fn chunks(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let n: u64 = 0
+    for ch in std.text.chars(text) {
+        if n == width {
+            out.push(line.clone())
+            line = ""
+            n = 0
+        }
+        line.push(std.text.from_scalar(ch))
+        n = n + 1
+    }
+    if line.len() > 0 || out.len() == 0 { out.push(line) }
+    out
+}
+
+/// Word-wraps prose to `width` characters; a single long word falls back to `chunks`.
+pub fn wrap_words(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let wl = v3in.width_of(word)
+        let ll = v3in.width_of(line)
+        if ll > 0 && ll + 1 + wl > width {
+            out.push(line.clone())
+            line = ""
+        }
+        if wl > width {
+            for part in chunks(word, width) {
+                if v3in.width_of(line) > 0 { out.push(line.clone()) }
+                line = part.clone()
+            }
+        } else {
+            if v3in.width_of(line) > 0 { line.push(" ") }
+            line.push(word)
+        }
+    }
+    if line.len() > 0 || out.len() == 0 { out.push(line) }
+    out
+}
+
+/// URL without its scheme, for compact list rows.
+pub fn short_url(url: str) -> str {
+    let at = url.find("://") ?? NONE
+    if at != NONE { url[at + 3..url.len()].clone() } else { url.clone() }
+}
+
+/// One redacted header as it is rendered in the inspector.
+pub fn header_line(h: v3in.Header) -> str { "${h.name}: ${h.value}" }
+
+pub fn entry_no(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+pub fn entry_label(e: v3in.TuiEntry) -> str { "#${entry_no(e.index)}" }
+
+// ---------------------------------------------------------------- small widgets
+
+fn label(mut v: ui.View<Msg>, key: str, text: str, s: ui.Style) {
+    v.text(key, text, v.style(s))
+}
+
+fn fixed_label(mut v: ui.View<Msg>, key: str, text: str, w: f32, s: ui.Style) {
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, v.style(s))
+}
+
+/// A capsule with `text`; the container style also carries the text colour and font.
+fn badge(mut v: ui.View<Msg>, key: str, text: str, s: ui.Style) {
+    let box_id = v.style(s)
+    let text_id = v.style(ui.Style { color: s.color, font: s.font })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: box_id }) { mut v =>
+        v.text("t", text, text_id)
+    }
+}
+
+fn fixed_badge(mut v: ui.View<Msg>, key: str, text: str, w: f32, s: ui.Style) {
+    let box_id = v.style(s)
+    let text_id = v.style(ui.Style { color: s.color, font: s.font })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, align: .Center, justify: .Center, style: box_id }) { mut v =>
+        v.text("t", text, text_id)
+    }
+}
+
+fn section_title(mut v: ui.View<Msg>, key: str, title: str, sub: str) {
+    v.row(key, ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        let bar = v.style(ui.Style { radius: 2.0, gradient: .Some(ui.Gradient { from: col(CYAN), to: col(PURPLE), vertical: true }) })
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, style: bar })
+        label(mut v, "title", title, caps_style(TEXT, 12.5))
+        if sub.len() > 0 { label(mut v, "sub", sub, text_style(MUTED, 11.5, ui.FACE_REGULAR)) }
+    }
+}
+
+fn counter(mut v: ui.View<Msg>, key: str, n: u64, name: str, color: u32) {
+    let s = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 5.0),
+        radius: 10.0,
+        gradient: .Some(ui.Gradient { from: tint(color, 0.22), to: tint(color, 0.08), vertical: true }),
+        border_w: 1.0,
+        border: .Some(tint(color, 0.8)),
+        shadow_blur: 16.0,
+        shadow_alpha: 0.45,
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: 74.0 }, align: .Center, gap: 0.0, style: s }) { mut v =>
+        label(mut v, "n", "${n}", ui.Style { color: .Some(col(color)), font: ui.Font { size_pt: 20.0, face: ui.FACE_BOLD, explicit_face: true, tabular_digits: true } })
+        label(mut v, "l", name, caps_style(TEXT, 9.5))
+    }
+}
+
+fn sev_pill(mut v: ui.View<Msg>, key: str, rank: u64) {
+    fixed_badge(mut v, key, rank_label(rank), 68.0, glow_pill_style(rank_color(rank)))
+}
+
+fn mono_lines(mut v: ui.View<Msg>, key: str, lines: Vec<str>, color: u32, size: f32) {
+    let id = v.style(mono_style(color, size))
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.text("l${i}", lines[i], id)
+        }
+    }
+}
+
+fn prose(mut v: ui.View<Msg>, key: str, text: str, width: u64, s: ui.Style) {
+    let id = v.style(s)
+    let lines = wrap_words(text, width)
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.text("l${i}", lines[i], id)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- frame
+
+pub fn draw(d: Deck, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let root = v.style(ui.Style { bg: .Some(col(BG)), pad: ui.Insets.all(PAD) })
+    v.col("root", ui.Box { h: .Fill, gap: GAP, style: root }) { mut v =>
+        header(d, mut v)
+        tabs(d, mut v)
+        let fade = v.style(ui.Style { fade_enter: true, enter_dy: 14.0 })
+        match d.screen {
+            Screen.Traffic => v.col("v-traffic", ui.Box { h: .Fill, style: fade }) { mut v => traffic(d, mut v, vp) },
+            Screen.Heatmap => v.col("v-heatmap", ui.Box { h: .Fill, style: fade }) { mut v => heatmap(d, mut v, vp) },
+            Screen.Secrets => v.col("v-secrets", ui.Box { h: .Fill, style: fade }) { mut v => secrets(d, mut v, vp) },
+        }
+    }
+    bind_keys(mut v)
+}
+
+fn bind_keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(ui.KeyIn.Char { ch: 106u32 }, none, Msg.SelNext)
+    v.key(ui.KeyIn.Char { ch: 107u32 }, none, Msg.SelPrev)
+    v.key(ui.KeyIn.Down, none, Msg.SelNext)
+    v.key(ui.KeyIn.Up, none, Msg.SelPrev)
+    v.key(ui.KeyIn.Char { ch: 49u32 }, none, Msg.SetView(0))
+    v.key(ui.KeyIn.Char { ch: 50u32 }, none, Msg.SetView(1))
+    v.key(ui.KeyIn.Char { ch: 51u32 }, none, Msg.SetView(2))
+    v.key(ui.KeyIn.Char { ch: 48u32 }, none, Msg.SetSev(0))
+    v.key(ui.KeyIn.Char { ch: 91u32 }, none, Msg.PrevView)
+    v.key(ui.KeyIn.Char { ch: 93u32 }, none, Msg.NextView)
+    v.key(ui.KeyIn.Tab, none, Msg.NextView)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, none, Msg.ToggleSort)
+    v.key(ui.KeyIn.Char { ch: 97u32 }, none, Msg.ClearFilters)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, none, Msg.Quit)
+    v.key(ui.KeyIn.Escape, none, Msg.Quit)
+}
+
+fn header(d: Deck, mut v: ui.View<Msg>) {
+    let hs = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 12.0),
+        radius: 16.0,
+        border_w: 1.0,
+        border: .Some(col(HAIRLINE)),
+        gradient: .Some(ui.Gradient { from: tint_on(RAISED, PURPLE, 0.10), to: tint_on(SURFACE, CYAN, 0.06) }),
+        shadow_blur: 30.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.6,
+    })
+    v.row("header", ui.Box { gap: 16.0, align: .Center, style: hs }) { mut v =>
+        v.canvas("emblem", ui.Size { w: 64.0, h: 64.0 }) { mut c, _t => paint_emblem(mut c) }
+        v.col("brand", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            v.row("title", ui.Box { w: .Hug, gap: 0.0, align: .Baseline }) { mut v =>
+                label(mut v, "a", "v3in", text_style(CYAN, 26.0, ui.FACE_BOLD))
+                label(mut v, "b", " // ", text_style(PURPLE, 26.0, ui.FACE_BOLD))
+                label(mut v, "c", "VULKAN CYBERDECK", ui.Style { color: .Some(col(TEXT)), font: ui.Font { size_pt: 26.0, face: ui.FACE_BOLD, explicit_face: true } })
+            }
+            label(mut v, "sub", "Offline HTTP capture auditor \u{00b7} native GPU front end built in Blood", text_style(MUTED, 12.0, ui.FACE_REGULAR))
+            v.row("caps", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                badge(mut v, "off", "OFFLINE \u{00b7} Fs ONLY", badge_style(GREEN, 0.14))
+                badge(mut v, "simd", "SIMD u8x32", badge_style(CYAN, 0.14))
+                badge(mut v, "safe", "0 UNSAFE CORE", badge_style(PURPLE, 0.16))
+                badge(mut v, "gpu", "VULKAN GPU", badge_style(PINK, 0.14))
+            }
+        }
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        v.col("capture", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+            label(mut v, "k", "LOADED CAPTURE", caps_style(MUTED, 9.5))
+            label(mut v, "f", v3in.clip(d.core.file, 46), mono_style(TEXT, 12.0))
+            label(mut v, "m", "${d.core.entries.len()} requests \u{00b7} ${d.counts.total} findings \u{00b7} ${d.core.format}", text_style(MUTED, 11.0, ui.FACE_REGULAR))
+        }
+        v.row("counters", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            counter(mut v, "high", d.counts.high, "HIGH", PINK)
+            counter(mut v, "med", d.counts.med, "MED", AMBER)
+            counter(mut v, "low", d.counts.low, "LOW", LOWC)
+            counter(mut v, "clean", d.clean, "CLEAN", GREEN)
+        }
+    }
+}
+
+fn tabs(d: Deck, mut v: ui.View<Msg>) {
+    let active = screen_index(d.screen)
+    v.col("tabbar", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("tabs", ui.Box { gap: TAB_GAP, align: .Center }) { mut v =>
+            for i in 0..3u64 {
+                let on = i == active
+                let s = toggle_style(if i == 2 { PINK } else if i == 1 { PURPLE } else { CYAN }, on)
+                let box_id = v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0), ..s })
+                let text_id = v.style(ui.Style { color: s.color, hover_color: s.hover_color, font: ui.Font { size_pt: 12.5, face: ui.FACE_BOLD, explicit_face: true } })
+                v.row_ix(i, ui.Box { w: .Fixed { pt: TAB_W }, align: .Center, justify: .Center, style: box_id }) { mut v =>
+                    v.on_click(Msg.SetView(i))
+                    v.text("t", "${i + 1}  ${screen_label(screen_at(i))}", text_id)
+                }
+            }
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            label(mut v, "hint", "j/k select \u{00b7} 1 2 3 views \u{00b7} [ ] tab cycle \u{00b7} s sort \u{00b7} 0 all \u{00b7} a reset \u{00b7} q quit", mono_style(MUTED, 10.5))
+        }
+        let x = v.spring("tab-ink", active.to_f32() * (TAB_W + TAB_GAP), ui.motion.MORPH)
+        v.row("ink", ui.Box { h: .Fixed { pt: 3.0 } }) { mut v =>
+            v.spacer("lead", .Fixed { pt: if x < 0.0 { 0.0 } else { x } }, .Fixed { pt: 3.0 })
+            let ink_id = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from: col(CYAN), to: col(PINK) }), shadow_blur: 10.0, shadow_alpha: 0.7 })
+            v.rect("bar", ui.Box { w: .Fixed { pt: TAB_W }, h: .Fixed { pt: 3.0 }, style: ink_id })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- traffic
+
+fn traffic(d: Deck, mut v: ui.View<Msg>, vp: ui.Size) {
+    let left_w = vp.w - PAD * 2.0 - INSPECTOR_W - GAP
+    let scope_w = if left_w - 30.0 < 200.0 { 200.0 } else { left_w - 30.0 }
+    let vis = visible(d)
+    v.row("traffic", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        v.col("left", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("scope", ui.Box { gap: 8.0, style: v.style(card_style()) }) { mut v =>
+                v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    section_title(mut v, "t", "RISK OSCILLOSCOPE", "weighted risk per request across the capture")
+                    v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                    badge(mut v, "peak", "PEAK ${d.max_risk}", badge_style(PINK, 0.16))
+                    badge(mut v, "sel", "CURSOR ${entry_label(d.core.entries[d.selected])}", badge_style(CYAN, 0.16))
+                }
+                v.canvas("wave", ui.Size { w: scope_w, h: 150.0 }) { mut c, _t => paint_scope(mut c, d) }
+            }
+            v.on_input({ move e => match e.kind {
+                ui.InputKind.Wheel { dy, .. } => if dy > 0.0 { ui.Reply.Send(Msg.SelNext) } else if dy < 0.0 { ui.Reply.Send(Msg.SelPrev) } else { ui.Reply.Take },
+                _ => ui.Reply.Pass,
+            } })
+            filter_bar(d, mut v, vis.len())
+            request_list(d, mut v, vis, left_w)
+        }
+        inspector(d, mut v)
+    }
+}
+
+fn filter_bar(d: Deck, mut v: ui.View<Msg>, shown: u64) {
+    v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        for i in 0..4u64 {
+            let f = sev_filter_at(i)
+            let color = if i == 1 { PINK } else if i == 2 { AMBER } else if i == 3 { LOWC } else { CYAN }
+            let s = toggle_style(color, d.sev == f)
+            let box_id = v.style(s)
+            let text_id = v.style(ui.Style { color: s.color, hover_color: s.hover_color, font: s.font })
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, style: box_id }) { mut v =>
+                v.on_click(Msg.SetSev(i))
+                v.text("t", sev_filter_label(f), text_id)
+            }
+        }
+        let sort = toggle_style(PURPLE, d.sort_risk)
+        let sort_box = v.style(sort)
+        let sort_text = v.style(ui.Style { color: sort.color, hover_color: sort.hover_color, font: sort.font })
+        v.row("sort", ui.Box { w: .Hug, align: .Center, style: sort_box }) { mut v =>
+            v.on_click(Msg.ToggleSort)
+            v.text("t", if d.sort_risk { "SORT \u{25be} RISK" } else { "SORT \u{25b8} ORDER" }, sort_text)
+        }
+        if d.rule.len() > 0 || d.host.len() > 0 {
+            let what = if d.rule.len() > 0 { "RULE ${d.rule}" } else { "HOST ${v3in.clip(d.host, 30)}" }
+            let s = toggle_style(AMBER, true)
+            let chip_box = v.style(s)
+            let chip_text = v.style(ui.Style { color: s.color, font: s.font })
+            v.row("chip", ui.Box { w: .Hug, align: .Center, style: chip_box }) { mut v =>
+                v.on_click(Msg.ClearFilters)
+                v.text("t", "${what}  \u{2715}", chip_text)
+            }
+        }
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        label(mut v, "count", "${shown} / ${d.core.entries.len()} shown", mono_style(MUTED, 11.0))
+    }
+}
+
+fn request_list(d: Deck, mut v: ui.View<Msg>, vis: Vec<u64>, width: f32) {
+    let list = v.style(ui.Style { pad: ui.Insets.all(8.0), radius: 14.0, border_w: 1.0, border: .Some(col(HAIRLINE)), bg: .Some(tint_on(BG, SURFACE, 0.7)) })
+    let url_px = width - 16.0 - 24.0 - 44.0 - 78.0 - 44.0 - 66.0 - 40.0 - 60.0
+    let url_chars = if url_px < 120.0 { 16 } else { (url_px / 7.0).to_u64() }
+    v.scroll("list", ui.Box { h: .Fill, gap: 4.0, style: list }) { mut v =>
+        if vis.len() == 0 {
+            label(mut v, "empty", "No requests match these filters. Press a or 0 to reset.", text_style(MUTED, 12.5, ui.FACE_REGULAR))
+        }
+        for k in 0..vis.len() {
+            let i = vis[k]
+            let e = d.core.entries[i]
+            let row = d.rows[i]
+            let sel = i == d.selected
+            v.row_ix(i, ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(sel)) }) { mut v =>
+                v.on_click(Msg.Select(i))
+                fixed_label(mut v, "ix", entry_label(e), 40.0, mono_style(if sel { CYAN } else { MUTED }, 11.5))
+                fixed_badge(mut v, "m", e.method, 74.0, badge_style(method_color(e.method), 0.18))
+                fixed_label(mut v, "st", "${e.status}", 40.0, ui.Style { color: .Some(col(status_color(e.status))), font: ui.Font { size_pt: 12.0, face: ui.FACE_TABULAR_MONO, explicit_face: true } })
+                let url_id = v.style(mono_style(if sel { TEXT } else { 0xc9cde0u32 }, 11.5))
+                v.text_box("url", v3in.clip(short_url(e.url), url_chars), .Fill, .Hug, url_id)
+                fixed_label(mut v, "n", if e.findings.len() == 0 { "" } else { "${e.findings.len()}\u{00d7}" }, 28.0, mono_style(MUTED, 11.0))
+                sev_pill(mut v, "sev", row.top)
+            }
+        }
+    }
+}
+
+fn inspector(d: Deck, mut v: ui.View<Msg>) {
+    let card = v.style(card_style())
+    let e = d.core.entries[d.selected]
+    let row = d.rows[d.selected]
+    v.col("inspector", ui.Box { w: .Fixed { pt: INSPECTOR_W }, h: .Fill, gap: 10.0, style: card }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            section_title(mut v, "t", "INSPECTOR", entry_label(e))
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            sev_pill(mut v, "sev", row.top)
+        }
+        v.scroll("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.row("ms", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                badge(mut v, "m", e.method, badge_style(method_color(e.method), 0.2))
+                badge(mut v, "s", "HTTP ${e.status}", badge_style(status_color(e.status), 0.16))
+                badge(mut v, "r", "RISK ${row.risk}", badge_style(PURPLE, 0.16))
+            }
+            kv(mut v, "host", "HOST", row.host, CYAN)
+            v.col("url", ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v, "k", "URL \u{00b7} REDACTED", caps_style(MUTED, 9.5))
+                mono_lines(mut v, "v", chunks(e.url, 56), TEXT, 11.0)
+            }
+            label(mut v, "fk", "FINDINGS (${e.findings.len()})", caps_style(MUTED, 9.5))
+            if e.findings.len() == 0 {
+                badge(mut v, "clean", "CLEAN \u{00b7} no rule fired", badge_style(GREEN, 0.16))
+            }
+            for i in 0..e.findings.len() {
+                let f = e.findings[i]
+                let fc = severity_color(f.severity)
+                let fs = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 10.0, border_w: 1.0, border: .Some(tint(fc, 0.45)), gradient: .Some(ui.Gradient { from: tint_on(SURFACE, fc, 0.10), to: col(SURFACE) }) })
+                v.col_ix(i, ui.Box { gap: 6.0, style: fs }) { mut v =>
+                    v.row("h", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        badge(mut v, "id", f.id, badge_style(family_color(f.id), 0.2))
+                        sev_pill(mut v, "sev", f.severity.rank().to_u64() + 1)
+                    }
+                    prose(mut v, "msg", f.message, 60, text_style(TEXT, 12.0, ui.FACE_REGULAR))
+                    if f.evidence.len() > 0 {
+                        mono_lines(mut v, "ev", chunks(f.evidence, 56), fc, 10.5)
+                    }
+                }
+            }
+            header_block(mut v, "rq", "REQUEST HEADERS", e.request_headers)
+            header_block(mut v, "rs", "RESPONSE HEADERS", e.response_headers)
+            v.col("bodyx", ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v, "k", "RESPONSE BODY \u{00b7} EXCERPT", caps_style(MUTED, 9.5))
+                let bs = v.style(ui.Style { pad: ui.Insets.all(8.0), radius: 8.0, bg: .Some(col(BG)), border_w: 1.0, border: .Some(col(HAIRLINE)) })
+                v.col("box", ui.Box { style: bs }) { mut v =>
+                    let lines = chunks(if row.body.len() == 0 { "(empty)" } else { row.body }, 56)
+                    let shown: Vec<str> = []
+                    for j in 0..lines.len() {
+                        if j < 8 { shown.push(lines[j].clone()) }
+                    }
+                    mono_lines(mut v, "v", shown, 0xc9cde0u32, 10.5)
+                }
+            }
+        }
+    }
+}
+
+fn kv(mut v: ui.View<Msg>, key: str, k: str, value: str, color: u32) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        label(mut v, "k", k, caps_style(MUTED, 9.5))
+        label(mut v, "v", v3in.clip(value, 56), mono_style(color, 12.0))
+    }
+}
+
+fn header_block(mut v: ui.View<Msg>, key: str, title: str, headers: Vec<v3in.Header>) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        label(mut v, "k", "${title} (${headers.len()})", caps_style(MUTED, 9.5))
+        let name_id = v.style(mono_style(CYAN, 10.5))
+        let val_id = v.style(mono_style(0xc9cde0u32, 10.5))
+        for i in 0..headers.len() {
+            let h = headers[i]
+            let lines = chunks(header_line(h), 58)
+            v.col_ix(i, ui.Box { gap: 0.0 }) { mut v =>
+                for j in 0..lines.len() {
+                    v.text("l${j}", lines[j], if j == 0 { name_id } else { val_id })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- heatmap
+
+fn heatmap(d: Deck, mut v: ui.View<Msg>, vp: ui.Size) {
+    let matrix_w = vp.w - PAD * 2.0 - HOSTS_W - GAP
+    let track_w = matrix_w - 28.0 - 24.0 - 82.0 - 290.0 - 40.0 - 66.0 - 60.0
+    let track = if track_w < 60.0 { 60.0 } else { track_w }
+    let max_count: u64 = 1
+    for r in d.rules {
+        if r.count > max_count { max_count = r.count }
+    }
+    v.row("heat", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        v.col("matrix", ui.Box { h: .Fill, gap: 8.0, style: v.style(card_style()) }) { mut v =>
+            section_title(mut v, "t", "RULE MATRIX", "hits per rule \u{00b7} click to drill into traffic")
+            family_strip(d, mut v)
+            v.scroll("rules", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..d.rules.len() {
+                    let r = d.rules[i]
+                    let fc = family_color(r.id)
+                    v.row_ix(i, ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(false)) }) { mut v =>
+                        v.on_click(Msg.FilterRule(i))
+                        v.canvas("beacon", ui.Size { w: 24.0, h: 24.0 }) { mut c, _t => paint_family(mut c, fc, r.count) }
+                        fixed_badge(mut v, "id", r.id, 82.0, badge_style(fc, 0.2))
+                        fixed_label(mut v, "desc", v3in.clip(r.desc, 40), 290.0, text_style(if r.count == 0 { MUTED } else { TEXT }, 12.0, ui.FACE_REGULAR))
+                        let ts = v.style(ui.Style { radius: 5.0, bg: .Some(col(BG)), border_w: 1.0, border: .Some(col(HAIRLINE)) })
+                        v.row("track", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: 12.0 }, style: ts }) { mut v =>
+                            let frac = r.count.to_f32() / max_count.to_f32()
+                            let target = if r.count == 0 { 0.0 } else { 6.0 + (track - 8.0) * frac }
+                            let wv = v.spring("grow", target, ui.motion.DRIFT)
+                            let fs = v.style(ui.Style { radius: 5.0, gradient: .Some(ui.Gradient { from: tint(fc, 0.55), to: col(fc) }), shadow_blur: 10.0, shadow_alpha: 0.6 })
+                            if r.count > 0 {
+                                v.rect("fill", ui.Box { w: .Fixed { pt: if wv < 2.0 { 2.0 } else { wv } }, h: .Fill, style: fs })
+                            }
+                        }
+                        fixed_label(mut v, "count", "${r.count}", 40.0, ui.Style { color: .Some(col(if r.count == 0 { MUTED } else { fc })), font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD, explicit_face: true, tabular_digits: true }, text_align: .Some(.Right) })
+                        if r.top == 0 {
+                            fixed_badge(mut v, "sev", "\u{2014}", 68.0, badge_style(MUTED, 0.08))
+                        } else {
+                            sev_pill(mut v, "sev", r.top)
+                        }
+                    }
+                }
+            }
+            v.col("spectrum", ui.Box { gap: 6.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    section_title(mut v, "t", "SEVERITY SPECTRUM", "${d.counts.total} findings")
+                    v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                    badge(mut v, "h", "HIGH ${d.counts.high}", badge_style(PINK, 0.2))
+                    badge(mut v, "m", "MED ${d.counts.med}", badge_style(AMBER, 0.2))
+                    badge(mut v, "l", "LOW ${d.counts.low}", badge_style(LOWC, 0.2))
+                }
+                v.canvas("bar", ui.Size { w: if matrix_w - 30.0 < 100.0 { 100.0 } else { matrix_w - 30.0 }, h: 30.0 }) { mut c, _t => paint_spectrum(mut c, d.counts.high, d.counts.med, d.counts.low) }
+            }
+        }
+        v.col("hosts", ui.Box { w: .Fixed { pt: HOSTS_W }, h: .Fill, gap: 8.0, style: v.style(card_style()) }) { mut v =>
+            section_title(mut v, "t", "HOST RISK BREAKDOWN", "${d.hosts.len()} hosts")
+            host_grid(d, mut v)
+        }
+    }
+}
+
+fn family_strip(d: Deck, mut v: ui.View<Msg>) {
+    let fams = ["SEC-", "CORS-", "CKY-", "HDR-", "INF-"]
+    let names = ["SECRETS", "CORS", "COOKIES", "HEADERS", "INFO LEAK"]
+    v.row("fams", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..fams.len() {
+            let n: u64 = 0
+            for r in d.rules {
+                if std.text.starts_with(r.id, fams[i]) { n = n + r.count }
+            }
+            let fc = family_color(fams[i])
+            let s = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 10.0, border_w: 1.0, border: .Some(tint(fc, 0.6)), gradient: .Some(ui.Gradient { from: tint_on(SURFACE, fc, 0.18), to: col(SURFACE), vertical: true }) })
+            v.col_ix(i, ui.Box { gap: 0.0, style: s }) { mut v =>
+                label(mut v, "n", "${n}", ui.Style { color: .Some(col(fc)), font: ui.Font { size_pt: 18.0, face: ui.FACE_BOLD, explicit_face: true, tabular_digits: true } })
+                label(mut v, "l", "${fams[i]}* \u{00b7} ${names[i]}", caps_style(MUTED, 9.0))
+            }
+        }
+    }
+}
+
+fn host_weight(h: v3in.HostStat) -> u64 { h.high * 9 + h.med * 3 + h.low }
+
+fn host_grid(d: Deck, mut v: ui.View<Msg>) {
+    let max_w: u64 = 1
+    for h in d.hosts {
+        if host_weight(h) > max_w { max_w = host_weight(h) }
+    }
+    let card_w = (HOSTS_W - 28.0 - 10.0) * 0.5
+    v.scroll("grid", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        let rows = (d.hosts.len() + 1) / 2
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 10.0 }) { mut v =>
+                for k in 0..2u64 {
+                    let i = r * 2 + k
+                    if i < d.hosts.len() {
+                        let h = d.hosts[i]
+                        let rank: u64 = if h.high > 0 { 3 } else if h.med > 0 { 2 } else if h.low > 0 { 1 } else { 0 }
+                        let hc = rank_color(rank)
+                        let level = host_weight(h).to_f32() / max_w.to_f32()
+                        let cs = v.style(ui.Style {
+                            pad: ui.Insets.all(10.0),
+                            radius: 12.0,
+                            border_w: 1.0,
+                            border: .Some(tint(hc, 0.45)),
+                            hover_border: .Some(col(hc)),
+                            gradient: .Some(ui.Gradient { from: tint_on(SURFACE, hc, 0.10), to: col(SURFACE), vertical: true }),
+                            animate: true,
+                        })
+                        v.row_ix(i, ui.Box { w: .Fixed { pt: card_w }, gap: 10.0, align: .Center, style: cs }) { mut v =>
+                            v.on_click(Msg.FilterHost(i))
+                            v.canvas("gauge", ui.Size { w: 60.0, h: 60.0 }) { mut c, _t => paint_gauge(mut c, level, hc) }
+                            v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                                label(mut v, "h", v3in.clip(h.host, 22), mono_style(TEXT, 11.0))
+                                label(mut v, "n", "${h.entries} req \u{00b7} risk ${host_weight(h)}", text_style(MUTED, 10.5, ui.FACE_REGULAR))
+                                v.row("sev", ui.Box { gap: 4.0 }) { mut v =>
+                                    badge(mut v, "h", "H ${h.high}", badge_style(if h.high > 0 { PINK } else { MUTED }, if h.high > 0 { 0.22 } else { 0.06 }))
+                                    badge(mut v, "m", "M ${h.med}", badge_style(if h.med > 0 { AMBER } else { MUTED }, if h.med > 0 { 0.22 } else { 0.06 }))
+                                    badge(mut v, "l", "L ${h.low}", badge_style(if h.low > 0 { LOWC } else { MUTED }, if h.low > 0 { 0.22 } else { 0.06 }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- secrets
+
+fn secrets(d: Deck, mut v: ui.View<Msg>, vp: ui.Size) {
+    let secret_n: u64 = 0
+    for it in d.vault {
+        if it.group == 0 { secret_n = secret_n + 1 }
+    }
+    let other_n = d.vault.len() - secret_n
+    let msg_chars = ((vp.w - PAD * 2.0 - 760.0) / 6.6).to_u64()
+    v.col("vault", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        let hero = v.style(ui.Style {
+            pad: ui.Insets.xy(18.0, 14.0),
+            radius: 16.0,
+            border_w: 1.0,
+            border: .Some(tint(PINK, 0.7)),
+            gradient: .Some(ui.Gradient { from: tint_on(RAISED, PINK, 0.16), to: tint_on(SURFACE, PURPLE, 0.10) }),
+            shadow_blur: 30.0,
+            shadow_dy: 8.0,
+            shadow_alpha: 0.6,
+        })
+        v.row("hero", ui.Box { gap: 18.0, align: .Center, style: hero }) { mut v =>
+            v.canvas("lock", ui.Size { w: 76.0, h: 76.0 }) { mut c, _t => paint_lock(mut c) }
+            v.col("txt", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                label(mut v, "t", "VAULT SEALED // MANDATORY REDACTION", ui.Style { color: .Some(col(PINK)), font: ui.Font { size_pt: 20.0, face: ui.FACE_BOLD, explicit_face: true } })
+                label(mut v, "s", "Raw values never reach this window: every secret is masked by the scanner before render.", text_style(MUTED, 12.0, ui.FACE_REGULAR))
+            }
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            counter(mut v, "sec", secret_n, "SECRETS", PINK)
+            counter(mut v, "risk", other_n, "CKY/CORS", PURPLE)
+        }
+        let list = v.style(ui.Style { pad: ui.Insets.all(8.0), radius: 14.0, border_w: 1.0, border: .Some(col(HAIRLINE)), bg: .Some(tint_on(BG, SURFACE, 0.7)) })
+        v.scroll("items", ui.Box { h: .Fill, gap: 6.0, style: list }) { mut v =>
+            if d.vault.len() == 0 {
+                label(mut v, "empty", "Nothing sealed: no secrets or high-risk cookie/CORS findings in this capture.", text_style(GREEN, 12.5, ui.FACE_REGULAR))
+            }
+            for i in 0..d.vault.len() {
+                let it = d.vault[i]
+                if i == 0 || d.vault[i - 1].group != it.group {
+                    let title = if it.group == 0 { "LEAKED SECRETS \u{00b7} SEC-*" } else { "HIGH-RISK COOKIE & CORS EXPOSURE" }
+                    v.row_ix(1000 + i, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, top: if i == 0 { 2.0 } else { 10.0 }, right: 4.0, bottom: 2.0 } }) { mut v =>
+                        label(mut v, "t", title, caps_style(if it.group == 0 { PINK } else { PURPLE }, 10.5))
+                    }
+                }
+                let f = it.finding
+                let fc = severity_color(f.severity)
+                v.row_ix(i, ui.Box { gap: 12.0, align: .Center, style: v.style(row_style(false)) }) { mut v =>
+                    v.on_click(Msg.Inspect(f.entry))
+                    sev_pill(mut v, "sev", f.severity.rank().to_u64() + 1)
+                    fixed_badge(mut v, "id", f.id, 82.0, badge_style(family_color(f.id), 0.2))
+                    let ss = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, bg: .Some(col(BG)), border_w: 1.0, border: .Some(tint(fc, 0.6)), shadow_blur: 12.0, shadow_alpha: 0.5 })
+                    v.row("seal", ui.Box { w: .Fixed { pt: 300.0 }, style: ss }) { mut v =>
+                        label(mut v, "t", v3in.clip(seal(f.evidence), 40), mono_style(fc, 11.0))
+                    }
+                    v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                        label(mut v, "m", v3in.clip(f.message, if msg_chars < 20 { 20 } else { msg_chars }), text_style(TEXT, 12.0, ui.FACE_REGULAR))
+                        label(mut v, "h", v3in.clip(v3in.host_of(f.url), 48), mono_style(MUTED, 10.5))
+                    }
+                    badge(mut v, "go", "#${entry_no(f.entry)} \u{2192} INSPECT", badge_style(CYAN, 0.14))
+                }
+            }
+        }
+    }
+}

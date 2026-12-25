@@ -1,0 +1,12 @@
+namespace v3in.desktop
+
+test "parse_args reads view, lock and capture path" {
+    let a = parse_args(["--view", "heatmap", "--lock-view", "--headless-render", "x.png", "--frames", "12"])
+    assert a.file == DEFAULT_CAPTURE
+    assert a.screen == Screen.Heatmap
+    assert a.lock
+    let b = parse_args(["cap.har", "--view", "secrets"])
+    assert b.file == "cap.har"
+    assert b.screen == Screen.Secrets
+    assert !b.lock
+}

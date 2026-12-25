@@ -1,0 +1,390 @@
+namespace v3in.desktop
+
+/// The three cyberdeck views.
+@derive(Copy, Eq)
+pub enum Screen { Traffic, Heatmap, Secrets }
+
+pub fn screen_index(s: Screen) -> u64 {
+    match s {
+        Screen.Traffic => 0,
+        Screen.Heatmap => 1,
+        Screen.Secrets => 2,
+    }
+}
+
+pub fn screen_at(i: u64) -> Screen {
+    if i % 3 == 1 { Screen.Heatmap } else if i % 3 == 2 { Screen.Secrets } else { Screen.Traffic }
+}
+
+pub fn screen_label(s: Screen) -> str {
+    match s {
+        Screen.Traffic => "TRAFFIC",
+        Screen.Heatmap => "HEATMAP",
+        Screen.Secrets => "SECRETS",
+    }
+}
+
+pub fn parse_screen(text: str) -> Option<Screen> {
+    let t = std.text.ascii_lower_str(text)
+    if t == "traffic" { Option.Some(Screen.Traffic) }
+    else if t == "heatmap" { Option.Some(Screen.Heatmap) }
+    else if t == "secrets" { Option.Some(Screen.Secrets) }
+    else { Option.None }
+}
+
+/// Severity filter pills. A pill keeps every request that has at least one finding of that level.
+@derive(Copy, Eq)
+pub enum SevFilter { All, High, Med, Low }
+
+pub fn sev_filter_at(i: u64) -> SevFilter {
+    if i == 1 { SevFilter.High } else if i == 2 { SevFilter.Med } else if i == 3 { SevFilter.Low } else { SevFilter.All }
+}
+
+pub fn sev_filter_label(f: SevFilter) -> str {
+    match f {
+        SevFilter.All => "ALL",
+        SevFilter.High => "HIGH",
+        SevFilter.Med => "MED",
+        SevFilter.Low => "LOW",
+    }
+}
+
+/// Every user intent the window can produce. Payloads are indexes, so messages stay plain data.
+@derive(Copy, Eq)
+pub enum Msg {
+    SetView(u64),
+    NextView,
+    PrevView,
+    SetSev(u64),
+    ToggleSort,
+    Select(u64),
+    SelNext,
+    SelPrev,
+    FilterRule(u64),
+    FilterHost(u64),
+    Inspect(u64),
+    ClearFilters,
+    Quit,
+}
+
+/// Display data for one request, aligned with `core.entries`. Every string is redacted.
+pub struct RowMeta {
+    pub host: str,
+    pub body: str,
+    /// Weighted risk: high 9, med 3, low 1 per finding.
+    pub risk: u64,
+    /// 0 clean, 1 low, 2 med, 3 high.
+    pub top: u64,
+}
+
+pub struct Deck {
+    pub core: v3in.TuiState,
+    pub rows: Vec<RowMeta>,
+    pub rules: Vec<v3in.RuleStat>,
+    pub hosts: Vec<v3in.HostStat>,
+    pub vault: Vec<v3in.VaultItem>,
+    pub counts: v3in.ReportCounts,
+    pub clean: u64,
+    pub max_risk: u64,
+    pub screen: Screen,
+    pub sev: SevFilter,
+    pub rule: str,
+    pub host: str,
+    pub sort_risk: bool,
+    /// Index into `core.entries` of the inspected request.
+    pub selected: u64,
+    /// Ignore input so a pinned view stays put (offscreen captures, demos).
+    pub lock: bool,
+}
+
+pub fn top_rank(e: v3in.TuiEntry) -> u64 {
+    let top: u64 = 0
+    for f in e.findings {
+        let r = f.severity.rank().to_u64() + 1
+        if r > top { top = r }
+    }
+    top
+}
+
+pub fn risk_score(e: v3in.TuiEntry) -> u64 {
+    let n: u64 = 0
+    for f in e.findings {
+        n = n + match f.severity {
+            v3in.Severity.High => 9,
+            v3in.Severity.Med => 3,
+            v3in.Severity.Low => 1,
+        }
+    }
+    n
+}
+
+/// Builds the window model from a parsed capture. Strings are redacted before they are stored.
+pub fn build_deck(file: str, format: str, entries: Vec<v3in.Entry>) -> Deck {
+    let findings = v3in.evaluate_all(entries)
+    let model = v3in.build_tui_entries(entries, findings)
+    let core = v3in.new_state(file, format, move model, v3in.Severity.Low)
+    let rows: Vec<RowMeta> = []
+    let i: u64 = 0
+    let max_risk: u64 = 0
+    let clean: u64 = 0
+    for e in core.entries {
+        let risk = risk_score(e)
+        if risk > max_risk { max_risk = risk }
+        if e.findings.len() == 0 { clean = clean + 1 }
+        let body = if i < entries.len() { redact_body(entries[i].body) } else { "" }
+        rows.push(RowMeta { host: v3in.host_of(e.url), body, risk, top: top_rank(e) })
+        i = i + 1
+    }
+    let rules = v3in.rule_stats(core)
+    let hosts = v3in.host_stats(core)
+    let vault = v3in.vault_items(core)
+    let counts = v3in.total_counts(core)
+    let d = Deck {
+        core,
+        rows,
+        rules,
+        hosts,
+        vault,
+        counts,
+        clean,
+        max_risk,
+        screen: Screen.Traffic,
+        sev: SevFilter.All,
+        rule: "",
+        host: "",
+        sort_risk: false,
+        selected: 0,
+        lock: false,
+    }
+    d.selected = hottest(d)
+    d
+}
+
+/// The riskiest request (first one on ties), so the inspector opens on something worth reading.
+pub fn hottest(d: Deck) -> u64 {
+    let best: u64 = 0
+    let best_risk: u64 = 0
+    let i: u64 = 0
+    for r in d.rows {
+        if r.risk > best_risk {
+            best = i
+            best_risk = r.risk
+        }
+        i = i + 1
+    }
+    best
+}
+
+priv fn sev_matches(f: v3in.Finding, sev: SevFilter) -> bool {
+    match sev {
+        SevFilter.All => true,
+        SevFilter.High => f.severity is .High,
+        SevFilter.Med => f.severity is .Med,
+        SevFilter.Low => f.severity is .Low,
+    }
+}
+
+/// True when the request passes the severity, rule and host filters.
+pub fn row_visible(d: Deck, i: u64) -> bool {
+    let e = d.core.entries[i]
+    if d.host.len() > 0 && d.rows[i].host != d.host { return false }
+    if d.sev is .All && d.rule.len() == 0 { return true }
+    for f in e.findings {
+        if (d.rule.len() == 0 || f.id == d.rule) && sev_matches(f, d.sev) { return true }
+    }
+    false
+}
+
+/// Indexes of visible requests in display order (capture order, or riskiest first).
+pub fn visible(d: Deck) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.core.entries.len() {
+        if row_visible(d, i) { out.push(i) }
+    }
+    if d.sort_risk {
+        let j: u64 = 1
+        while j < out.len() {
+            let k = j
+            while k > 0 && d.rows[out[k]].risk > d.rows[out[k - 1]].risk {
+                let tmp = out[k - 1]
+                out[k - 1] = out[k]
+                out[k] = tmp
+                k = k - 1
+            }
+            j = j + 1
+        }
+    }
+    out
+}
+
+priv fn position_of(list: Vec<u64>, x: u64) -> Option<u64> {
+    let i: u64 = 0
+    for v in list {
+        if v == x { return Option.Some(i) }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// Keeps the selection on a visible request after a filter change.
+pub fn settle_selection(mut d: Deck) {
+    let vis = visible(d)
+    if vis.len() == 0 { return }
+    if position_of(vis, d.selected) is .None { d.selected = vis[0] }
+}
+
+priv fn step_selection(mut d: Deck, forward: bool) {
+    let vis = visible(d)
+    if vis.len() == 0 { return }
+    if position_of(vis, d.selected) is .Some(p) {
+        if forward && p + 1 < vis.len() { d.selected = vis[p + 1] }
+        if !forward && p > 0 { d.selected = vis[p - 1] }
+    } else {
+        d.selected = vis[0]
+    }
+}
+
+/// Applies one message. Returns true when the window should close.
+pub fn apply(mut d: Deck, msg: Msg) -> bool {
+    if d.lock {
+        return msg is .Quit
+    }
+    match msg {
+        Msg.SetView(i) => d.screen = screen_at(i),
+        Msg.NextView => d.screen = screen_at(screen_index(d.screen) + 1),
+        Msg.PrevView => d.screen = screen_at(screen_index(d.screen) + 2),
+        Msg.SetSev(i) => {
+            d.sev = sev_filter_at(i)
+            settle_selection(mut d)
+        },
+        Msg.ToggleSort => d.sort_risk = !d.sort_risk,
+        Msg.Select(i) => {
+            if i < d.core.entries.len() { d.selected = i }
+        },
+        Msg.SelNext => step_selection(mut d, true),
+        Msg.SelPrev => step_selection(mut d, false),
+        Msg.FilterRule(i) => {
+            if i < d.rules.len() {
+                d.rule = d.rules[i].id.clone()
+                d.host = ""
+                d.sev = SevFilter.All
+                d.screen = Screen.Traffic
+                settle_selection(mut d)
+            }
+        },
+        Msg.FilterHost(i) => {
+            if i < d.hosts.len() {
+                d.host = d.hosts[i].host.clone()
+                d.rule = ""
+                d.sev = SevFilter.All
+                d.screen = Screen.Traffic
+                settle_selection(mut d)
+            }
+        },
+        Msg.Inspect(i) => {
+            if i < d.core.entries.len() {
+                d.rule = ""
+                d.host = ""
+                d.sev = SevFilter.All
+                d.selected = i
+                d.screen = Screen.Traffic
+            }
+        },
+        Msg.ClearFilters => {
+            d.rule = ""
+            d.host = ""
+            d.sev = SevFilter.All
+            settle_selection(mut d)
+        },
+        Msg.Quit => return true,
+    }
+    false
+}
+
+// ---------------------------------------------------------------- redaction helpers
+
+/// Replaces every occurrence of `from` in `text` with `to`.
+pub fn replace_all(text: str, from: str, to: str) -> str {
+    if from.len() == 0 { return text.clone() }
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find(from) ?? NONE
+        if at != NONE {
+            out.push(rest[0..at].clone())
+            out.push(to)
+            rest = rest[at + from.len()..rest.len()].clone()
+        } else {
+            break
+        }
+    }
+    out.push(rest)
+    out
+}
+
+pub const NONE: u64 = 18446744073709551615u64
+
+pub const SEAL: str = "••••••••"
+
+/// The vault preview of an already-redacted evidence string: every redaction marker becomes a seal.
+pub fn seal(evidence: str) -> str {
+    if evidence.len() == 0 { return "[sealed]" }
+    let a = replace_all(evidence, "...[redacted]", SEAL)
+    replace_all(a, "[redacted]", SEAL)
+}
+
+priv fn is_sensitive_key(k: str) -> bool {
+    let n = std.text.ascii_lower_str(k)
+    std.text.contains(n, "password") || std.text.contains(n, "passwd") || std.text.contains(n, "secret") || std.text.contains(n, "token") || std.text.contains(n, "api_key") || std.text.contains(n, "apikey") || std.text.contains(n, "authorization") || std.text.contains(n, "session") || n == "jwt" || n == "key" || std.text.contains(n, "private")
+}
+
+/// Masks the string value of sensitive JSON keys ("password": "..." and friends).
+pub fn mask_json_secrets(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        if b[i] == 34u8 {
+            // Read a quoted key.
+            let j = i + 1
+            while j < n && b[j] != 34u8 {
+                if b[j] == 92u8 { j = j + 1 }
+                j = j + 1
+            }
+            if j >= n {
+                out.push_str(text[i..n])
+                return out.to_str() ?? "[redacted]"
+            }
+            let key = text[i + 1..j].clone()
+            out.push_str(text[i..j + 1])
+            let k = j + 1
+            while k < n && (b[k] == 32u8 || b[k] == 58u8) { k = k + 1 }
+            let has_colon = std.text.contains(text[j + 1..k].clone(), ":")
+            if has_colon && k < n && b[k] == 34u8 && is_sensitive_key(key) {
+                let m = k + 1
+                while m < n && b[m] != 34u8 {
+                    if b[m] == 92u8 { m = m + 1 }
+                    m = m + 1
+                }
+                out.push_str(text[j + 1..k + 1])
+                out.push_str("[redacted]")
+                if m < n { out.push_str("\"") }
+                i = if m < n { m + 1 } else { n }
+            } else {
+                i = j + 1
+            }
+        } else {
+            let start = i
+            while i < n && b[i] != 34u8 { i = i + 1 }
+            out.push_str(text[start..i])
+        }
+    }
+    out.to_str() ?? "[redacted]"
+}
+
+/// Response body excerpt safe to render: known secret shapes and sensitive JSON values are masked.
+pub fn redact_body(body: str) -> str {
+    let masked = mask_json_secrets(v3in.redact_secrets_in(body))
+    v3in.clip(v3in.sanitize_text(masked), 420)
+}

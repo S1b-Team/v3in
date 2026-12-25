@@ -14,10 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang and lld
+      - name: Install build and Linux UI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y clang lld pkg-config unzip \
+            libfreetype6-dev libharfbuzz-dev libfontconfig1-dev \
+            libxcb1-dev libxkbcommon-dev libwayland-dev
 
       - name: Install Blood 0.0.23
         run: |
@@ -27,16 +29,37 @@ jobs:
           tar -xzf blood.tar.gz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
 
+      - name: Install wgpu-native v29
+        run: |
+          curl -fsSL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c -
+          mkdir -p /tmp/wgpu
+          unzip -q wgpu.zip -d /tmp/wgpu
+          sudo cp -r /tmp/wgpu/include/webgpu /usr/local/include/
+          sudo cp /tmp/wgpu/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+
+      - name: Fetch workspace packages
+        run: blood pkg fetch
+
       - name: Check
         run: blood check --all-errors
 
       - name: Lint
         run: blood lint
 
-      - name: Test
+      - name: Test (core + desktop)
+        env:
+          BLOOD_CC: ${{ github.workspace }}/desktop/scripts/blood-cc
         run: blood test
 
-      - name: Build
+      - name: Build core release
+        run: blood build --release
+
+      - name: Build desktop release
+        working-directory: desktop
+        env:
+          BLOOD_CC: ${{ github.workspace }}/desktop/scripts/blood-cc
         run: blood build --release
 
       - name: Smoke test scans

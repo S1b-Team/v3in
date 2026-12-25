@@ -26,6 +26,6 @@ Redaction covers the patterns and sensitive names that `v3in` knows about. Revie
 
 Please do not open a public issue for a security problem.
 
-Report it privately through GitHub Security Advisories on [ind4skylivey/v3in](https://github.com/ind4skylivey/v3in/security/advisories/new). Include the affected version, the steps to reproduce, and a minimal capture if one is needed. Use synthetic data only, and redact any real secret before attaching a file.
+Report it privately through GitHub Security Advisories on [S1b-Team/v3in](https://github.com/S1b-Team/v3in/security/advisories/new). Include the affected version, the steps to reproduce, and a minimal capture if one is needed. Use synthetic data only, and redact any real secret before attaching a file.
 
 You should receive an acknowledgement within a few days. We will confirm the issue, prepare a fix, and credit you in the advisory unless you prefer to stay anonymous.
