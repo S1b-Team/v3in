@@ -111,11 +111,11 @@ This produces `./v3in`.
 
 An optional native GPU desktop frontend lives in [`desktop/`](desktop/README.md). It shares the same offline scanning engine through the Blood workspace (`workspace.blood`) and adds a Vulkan-rendered risk oscilloscope, host risk ring gauges, and a sealed secrets vault using `pkg/ui` and `pkg/motion`.
 
-![Vulkan desktop Traffic view](docs/screenshots/gui-traffic.png)
+![v3in Vulkan Desktop UI showcase](docs/screenshots/v3in-showcase.gif)
 
-![Vulkan desktop Heatmap view](docs/screenshots/gui-heatmap.png)
+*A 12-second tour of the Vulkan desktop UI: the Traffic risk oscilloscope, a Heatmap drill-down into Traffic, and the sealed Secrets vault.*
 
-![Vulkan desktop Secrets vault](docs/screenshots/gui-secrets.png)
+[Watch HD MP4 (1440×900, 30 fps)](docs/screenshots/v3in-showcase.mp4)
 
 ## Development
 
